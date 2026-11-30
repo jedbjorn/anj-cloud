@@ -259,12 +259,19 @@ installs) runs the same check and always answers in the status line:
 updates** or **The update could not be downloaded** (the reason is the
 tooltip), **Update could not be verified**, or why it cannot ask: **Pair this
 device to check for updates.** / **Sync is not running: check for updates
-again once it has started.** The automatic checks stay silent when the server
-cannot be reached.
+again once it has started.** It also brings back an offer dismissed with Later,
+even when it cannot ask the server (the notice and the reason both show). The
+automatic checks stay silent when the server cannot be reached.
 
-Any failed check discards the download, installs nothing and shows only
-**Update could not be verified** in the status (the reason is its tooltip and
-in `manager.jsonl`). Once the app has quit for an update, `apply-update` always
+A release that fails verification (its manifest's signature, key id, target or
+version before the download; the downloaded package's size or SHA-256, or the
+installed manager's check, after it) is discarded: nothing is installed and the
+status shows only **Update could not be verified** (the reason is its tooltip;
+the manager's refusals are also in `manager.jsonl`). A request to the server
+that fails discards nothing: automatic checks stay silent and **Check for
+updates** shows **Could not check for updates**; a download that breaks off is
+removed and fetched again at the next check (**The update could not be
+downloaded** after Check for updates). Once the app has quit for an update, `apply-update` always
 answers and restarts it, whatever goes wrong (a refusal, a missing download, a
 full disk, an unreadable installation):
 
