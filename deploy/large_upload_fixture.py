@@ -352,7 +352,9 @@ class Fixture:
             progress = {}
             killed = asyncio.ensure_future(self.put_file(a, first, source, rate=4 * MIB, progress=progress))
             receiving = await self.wait_receiving()
-            refused = await self.raw_put(b, second, 200 * MIB, send=200 * MIB)
+            # Headers only: the answer must come without any body byte. (A client still sending when the
+            # gateway answers and closes can lose the answer to the reset; it then retries all the same.)
+            refused = await self.raw_put(b, second, 200 * MIB)
             if not refused["status_line"].startswith("HTTP/1.1 503 ") or "retry-after" not in refused["headers"]:
                 raise RuntimeError("The second upload was not refused 503 with Retry-After: " + refused["status_line"])
             await asyncio.sleep(2)
