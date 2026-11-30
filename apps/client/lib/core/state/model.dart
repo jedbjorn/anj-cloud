@@ -2,6 +2,16 @@ import 'dart:collection';
 
 enum Retention { local, cloud }
 
+/// The statuses of a row whose item is gone for good: deleted here, deleted
+/// on another device or in the cloud, or removed locally (including moved
+/// out of the root once its deletion was acknowledged). The one definition
+/// every module uses (spec #62 Cleanup Rule): the pass that sets one of them
+/// also removes the row and its private copies ([SyncCleanup]).
+const terminalStatuses = {'deleted', 'deleted remotely', 'removed locally'};
+
+/// [status] is one of [terminalStatuses].
+bool isTerminalStatus(String? status) => terminalStatuses.contains(status);
+
 enum ItemKind { file, directory, unsupported }
 
 /// Receives in-place mutations of manifest rows so a save writes only the
@@ -245,21 +255,14 @@ class Entry {
     if (v != _status) {
       _status = v;
       // A file's own storage choice (spec #45) ends with the file: a row
-      // kept as the record of its deletion never passes it to a new file
-      // that later takes the same path, here or in the cloud.
-      if (_kind == ItemKind.file && deletedRecordStatuses.contains(v)) {
+      // in a terminal state never passes it to a new file that later takes
+      // the same path, here or in the cloud.
+      if (_kind == ItemKind.file && terminalStatuses.contains(v)) {
         _override = null;
       }
       _changed();
     }
   }
-
-  /// The statuses of a row kept as the record of a file that is gone.
-  static const deletedRecordStatuses = {
-    'deleted',
-    'deleted remotely',
-    'removed locally',
-  };
 
   String? _conflict;
   String? get conflict => _conflict;

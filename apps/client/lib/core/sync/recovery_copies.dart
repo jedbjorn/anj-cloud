@@ -7,7 +7,6 @@ import '../ports/release_guard.dart';
 import '../state/manifest.dart';
 import '../state/model.dart';
 import '../local/root_tree.dart';
-import 'staging_release.dart';
 import 'sync_path_policy.dart';
 
 /// Conflicts whose only subject is a retained copy (decision #37). Once the
@@ -27,7 +26,7 @@ const copyOnlyConflicts = {
   preservedChangedConflict,
 };
 
-const _terminalStatuses = {'deleted', 'deleted remotely', 'removed locally'};
+
 
 /// Operations that never make a path busy or hold a staging file in use.
 const _passive = {
@@ -108,14 +107,8 @@ class RecoveryCopies {
     }
   }
 
-  bool _busy(String path) => manifest
-      .operationsAt(path)
-      .any(
-        (o) => StagingRelease.busyKinds.contains(o.kind) || o.kind == 'recover',
-      );
-
   bool _terminal(Entry entry) =>
-      _terminalStatuses.contains(entry.status) &&
+      terminalStatuses.contains(entry.status) &&
       !manifest.operationsAt(entry.path).any((o) => !_passive.contains(o.kind));
 
   /// Another row also lists [staged] as its copy: Dismiss and Recover then
@@ -271,79 +264,12 @@ class RecoveryCopies {
       entry.conflict == null &&
       record.hash == entry.baselineHash;
 
-  /// The row's copies for the library: staging paths, total bytes (each
-  /// distinct file once) and whether any copy's ownership is uncertain.
-  Map<String, Object?>? describe(String path) {
-    final copies = copiesOf(path);
-    if (copies.isEmpty) return null;
-    final inodes = <String>{};
-    var bytes = 0;
-    for (final c in copies) {
-      if (c.info != null && inodes.add(c.info!.identity)) bytes += c.info!.size;
-    }
-    return {
-      'paths': [for (final c in copies) c.staged],
-      // Identity and size per present copy, so a bulk total counts each
-      // file once even when rows share one.
-      'files': [
-        for (final c in copies)
-          if (c.info != null)
-            {'identity': c.info!.identity, 'size': c.info!.size},
-      ],
-      'count': inodes.length,
-      'bytes': bytes,
-      'recoverable': copies.any(_owned),
-    };
-  }
-
   bool _owned(RecoveryCopy c) =>
       c.info != null &&
       c.record != null &&
       c.record!.phase == 'complete' &&
       c.record!.data['identity'] == c.info!.identity &&
       c.record!.data['directoryIdentity'] == tree.native.identity(tree.stageFd);
-
-  /// Recover or dismiss each target; one failure never stops the others.
-  /// Dismiss targets carry `copies`, the staging paths the user confirmed:
-  /// only those are deleted, so a copy that appeared since is kept.
-  Map<String, Object?> apply(
-    String action,
-    List<Map<String, dynamic>> targets,
-  ) {
-    if (!{'recover', 'dismiss'}.contains(action) || targets.isEmpty) {
-      throw const FileSystemException('Choose a recovery copy and an action.');
-    }
-    tree.native.checkRoot(tree.fd, tree.root.path);
-    tree.native.checkRoot(tree.stageFd, tree.staging.path);
-    recoverInterrupted();
-    var accepted = 0;
-    final errors = <String>[];
-    final restored = <Map<String, Object?>>[];
-    final seen = <String>{};
-    for (final target in targets) {
-      final path = target['path'] as String;
-      try {
-        validateRelative(path);
-        if (!seen.add(path)) {
-          throw const FileSystemException('Duplicate target.');
-        }
-        if (action == 'recover') {
-          restored.add(recover(path));
-        } else {
-          dismiss(path, (target['copies'] as List? ?? []).cast<String>());
-        }
-        accepted++;
-      } on FileSystemException catch (error) {
-        errors.add('$path: ${_message(error)}');
-      }
-    }
-    return {
-      'accepted': accepted,
-      'failed': targets.length - accepted,
-      'errors': errors,
-      'restored': restored,
-    };
-  }
 
   static String _message(Object error) => switch (error) {
     FileSystemException(:final message, :final osError)
@@ -353,45 +279,7 @@ class RecoveryCopies {
     _ => '$error',
   };
 
-  void _requireIdle(String path) {
-    if (_busy(path)) {
-      throw const FileSystemException(
-        'This file has pending sync work. Try again once it finishes.',
-      );
-    }
-  }
-
   // ---------------------------------------------------------------- Dismiss
-
-  /// Deletes the confirmed copies of [path]. Names that share one file
-  /// (hard links) are one copy and go together. Copies that cannot be
-  /// deleted (busy, changed, ownership unknown) are kept and reported.
-  void dismiss(String path, List<String> confirmed) {
-    _requireIdle(path);
-    final chosen = copiesOf(path)
-        .where((c) => confirmed.contains(c.staged))
-        .toList();
-    if (chosen.isEmpty) {
-      throw const FileSystemException(
-        'Its recovery copies changed. Look again before dismissing.',
-      );
-    }
-    final groups = _byFile(chosen);
-    final kept = <String>[];
-    for (final group in groups) {
-      try {
-        _remove(group, path);
-      } on FileSystemException catch (error) {
-        kept.add(_message(error));
-      }
-    }
-    _settle(path);
-    if (kept.isNotEmpty) {
-      throw FileSystemException(
-        '${kept.length} of ${groups.length} ${groups.length == 1 ? 'copy was' : 'copies were'} kept: ${kept.toSet().join('; ')}',
-      );
-    }
-  }
 
   /// Copies grouped by file: names with the same identity together; a name
   /// whose file is absent stands alone.
@@ -545,52 +433,7 @@ class RecoveryCopies {
     manifest.save();
   }
 
-  /// With no copy left, a conflict that only described the copy ends: a
-  /// completed deletion stays completed (its row disappears); a present
-  /// file is read again by the next pass; a cloud-only file is cloud-only.
-  void _settle(String path) {
-    final entry = manifest.entries[path];
-    if (entry == null) return;
-    final remaining = copiesOf(path).where((c) => c.retained);
-    if (remaining.isNotEmpty ||
-        entry.remoteCopy != null ||
-        !copyOnlyConflicts.contains(entry.conflict)) {
-      return;
-    }
-    entry.conflict = null;
-    if (!_terminalStatuses.contains(entry.status)) {
-      if (entry.expectedPresent) {
-        entry.refreshRemote = true;
-        entry.status = 'queued';
-      } else {
-        entry.status = entry.etag != null ? 'cloud-only' : 'removed locally';
-      }
-    }
-    manifest.save();
-    restored(path);
-  }
-
   // ---------------------------------------------------------------- Recover
-
-  /// The newest copy: retained copies first, then by modification time.
-  RecoveryCopy? newest(String path) {
-    final owned = copiesOf(path).where(_owned).toList()
-      ..sort((a, b) {
-        if (a.retained != b.retained) return a.retained ? -1 : 1;
-        return b.info!.modifiedMs.compareTo(a.info!.modifiedMs);
-      });
-    return owned.firstOrNull;
-  }
-
-  /// Restores the newest copy of [path] and returns where it went.
-  Map<String, Object?> recover(String path) {
-    _requireIdle(path);
-    final source = newest(path);
-    if (source == null) {
-      throw const FileSystemException('No recovery copy here can be restored.');
-    }
-    return _restore(path, source, destination(path));
-  }
 
   /// The crash-safe write of spec #25: [source] is copied into a recorded
   /// staging file, fsynced and read back, then renamed to [destination]
@@ -721,7 +564,7 @@ class RecoveryCopies {
     var folder = parent;
     while (folder != '.') {
       final entry = manifest.entries[folder];
-      if (entry != null && _terminalStatuses.contains(entry.status)) {
+      if (entry != null && terminalStatuses.contains(entry.status)) {
         return false;
       }
       if (manifest.operationsAt(folder).any((o) => o.kind == 'delete')) {
@@ -847,7 +690,6 @@ class RecoveryCopies {
     if (tempRecord != null) manifest.operations.remove(tempRecord.id);
     manifest.operations.remove(op.id);
     manifest.save();
-    _settle(row);
     return kept;
   }
 

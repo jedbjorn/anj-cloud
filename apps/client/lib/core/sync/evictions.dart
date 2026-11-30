@@ -73,25 +73,18 @@ class Evictions {
     manifest.save();
   }
 
+  /// Deletes the private names of a quarantine that cannot finish as proven
+  /// (spec #62). Set by the engine.
+  void Function(List<String> names)? discard;
+
+  /// A quarantined copy that cannot be released as proven (a replacement
+  /// is at its path, or its bytes changed) is no Recovery copy (spec #62):
+  /// the eviction ends and the copy is deleted from the private area. The
+  /// file at the path, if any, is the live one.
   void retain(Operation op, Entry entry, String reason) {
-    if (op.staged != null && info(op.staged!) != null) {
-      if (!entry.preservedCopies.contains(op.staged)) {
-        entry.preservedCopies.add(op.staged!);
-      }
-      final record = Operation(
-        uniqueId(),
-        'retained',
-        entry.path,
-        staged: op.staged,
-        hash: op.hash,
-        expectedEtag: op.expectedEtag,
-      );
-      manifest.operations[record.id] = record;
-    }
-    entry.conflict = reason;
-    entry.status = 'conflict';
     manifest.operations.remove(op.id);
     manifest.save();
+    if (op.staged != null) discard?.call([op.staged!]);
   }
 
   void recover(
@@ -222,11 +215,6 @@ class Evictions {
           ['upload', 'delete', 'preserve'].contains(o.kind),
     )) {
       entry.status = 'Cloud pending: pending work is retained.';
-      return;
-    }
-    if (artifacts.hasLegacyOrUncertain) {
-      entry.status =
-          'Cloud pending: untracked or changed recovery files are retained.';
       return;
     }
     final fromQuarantine =

@@ -14,10 +14,6 @@ import 'recovery_copies.dart';
 /// staging name of the same file (`names`).
 const deviceTrashKind = 'trash';
 
-/// Statuses of a completed deletion. A copy such a row still holds is a
-/// deletion-produced copy: it goes to the device trash, never a row.
-const deletionStatuses = {'deleted', 'deleted remotely', 'removed locally'};
-
 /// How long trash is kept while the server has not said (spec #44).
 const defaultTrashDays = 7;
 
@@ -140,159 +136,6 @@ class DeviceTrash {
 
   int get bytes => items().fold(0, (sum, item) => sum + item.size);
 
-  /// Moves the copy each completed deletion produced into the trash (also the
-  /// migration of rows left by earlier versions, T7: their clock starts now):
-  /// the bytes a deletion preserved, or the snapshot of a file removed before
-  /// it ever uploaded. Every other copy of the row (a replacement, eviction or
-  /// conflict copy, a leftover snapshot) keeps its Recovery row (spec #44).
-  /// A row with pending work, a conflict about something other than its
-  /// copy, or a copy whose ownership is uncertain keeps its row too. Returns
-  /// how many copies moved.
-  int collect() {
-    var moved = 0;
-    final now = _now;
-    final serverTrash = this.serverTrash;
-    for (final entry in manifest.entries.values.toList()) {
-      if (!deletionStatuses.contains(entry.status)) continue;
-      if (entry.conflict != null &&
-          !copyOnlyConflicts.contains(entry.conflict)) {
-        continue;
-      }
-      if (manifest
-          .operationsAt(entry.path)
-          .any((o) => !_passive.contains(o.kind))) {
-        continue;
-      }
-      final copies = recovery.copiesOf(entry.path);
-      if (copies.isEmpty) continue;
-      var changed = false;
-      var kept = false;
-      for (final group in RecoveryCopies.byFile(copies)) {
-        final present = group.where((c) => c.info != null).toList();
-        if (present.isEmpty) {
-          for (final c in group) {
-            recovery.forget(c.staged, c.record);
-          }
-          continue;
-        }
-        final names = {for (final c in present) c.staged};
-        final deletion = manifest.operations.values
-            .where(
-              (o) =>
-                  o.kind == 'retained' &&
-                  o.path == entry.path &&
-                  names.contains(o.staged) &&
-                  (o.data['deletion'] == true ||
-                      o.data['unsyncedRemoval'] == true),
-            )
-            .firstOrNull;
-        if (deletion == null || !present.every(recovery.owned)) {
-          kept = true;
-          continue;
-        }
-        final edited =
-            deletion.data['localChanged'] == true ||
-            entry.conflict == preservedChangedConflict;
-        // A copy of a version the server holds waits for spec #12 rule 2
-        // (released once nothing holds it open) when the server has a trash
-        // to restore from; a copy found changed comes here at once.
-        if (serverTrash &&
-            !edited &&
-            entry.conflict == null &&
-            deletion.data['deletion'] == true &&
-            deletion.data['deletedVersionHash'] != null) {
-          kept = true;
-          continue;
-        }
-        final lead = present.first;
-        // The same bytes of the same deletion already in the trash (a deletion
-        // copy and the snapshot of an upload that never finished): one entry;
-        // this copy is released under the guard once it verifies identical.
-        final twin = _twin(entry.path, lead, now);
-        if (twin != null) {
-          try {
-            recovery.removeNamesVerified(present, entry.path, twin);
-            changed = true;
-          } on FileSystemException {
-            kept = true;
-          }
-          continue;
-        }
-        final record =
-            Operation(
-                uniqueId(),
-                deviceTrashKind,
-                entry.path,
-                staged: lead.staged,
-                hash: lead.record?.hash ?? deletion.hash,
-              )
-              ..data = {
-                'at': now,
-                'size': lead.info!.size,
-                'names': [for (final c in present) c.staged],
-                if (edited) 'changed': true,
-              };
-        manifest.operations[record.id] = record;
-        for (final c in present) {
-          manifest.operations.removeWhere(
-            (_, o) => o.kind == 'retained' && o.staged == c.staged,
-          );
-          entry.preservedCopies.remove(c.staged);
-        }
-        changed = true;
-        moved++;
-      }
-      // The conflict only described the copy, which is now in the trash.
-      if (changed && !kept && copyOnlyConflicts.contains(entry.conflict)) {
-        entry.conflict = null;
-      }
-      if (changed) manifest.save();
-    }
-    return moved;
-  }
-
-  /// The content hash of the trash record for [path] made within
-  /// [sameDeletion] of [now] that holds exactly [copy]'s bytes, else null.
-  String? _twin(String path, RecoveryCopy copy, int now) {
-    final recent = records
-        .where(
-          (r) =>
-              r.path == path &&
-              ((r.data['at'] as int? ?? now) - now).abs() <=
-                  sameDeletion.inMilliseconds,
-        )
-        .toList();
-    if (recent.isEmpty) return null;
-    final hash = _hash(copy);
-    if (hash == null) return null;
-    for (final record in recent) {
-      var known = record.data['sha'] as String?;
-      if (known == null) {
-        final lead = recovery
-            .trashCopies(record)
-            .where((c) => c.info != null)
-            .firstOrNull;
-        known = lead == null ? null : _hash(lead);
-        if (known != null) record.data['sha'] = known;
-      }
-      if (known == hash) return hash;
-    }
-    return null;
-  }
-
-  String? _hash(RecoveryCopy copy) {
-    try {
-      return tree.native.copyAndHash(
-        tree.stageFd,
-        p.basename(copy.staged),
-        null,
-        purpose: 'trash-twin',
-      );
-    } on FileSystemException {
-      return null;
-    }
-  }
-
   /// Removes copies older than [days] (more than exactly that long ago) and
   /// records whose file is gone. One that cannot be removed now (busy,
   /// changed) is retried at the next pass. Returns how many went.
@@ -402,7 +245,7 @@ class DeviceTrash {
       while (ancestor != '.') {
         final row = manifest.entries[ancestor];
         if (row != null &&
-            deletionStatuses.contains(row.status) &&
+            terminalStatuses.contains(row.status) &&
             row.kind == ItemKind.directory &&
             !manifest
                 .operationsAt(ancestor)
@@ -420,7 +263,7 @@ class DeviceTrash {
     // baseline may be these very bytes) would otherwise never upload it.
     final row = manifest.entries[destination];
     if (row != null &&
-        deletionStatuses.contains(row.status) &&
+        terminalStatuses.contains(row.status) &&
         row.etag == null &&
         !manifest
             .operationsAt(destination)

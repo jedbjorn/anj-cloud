@@ -14,7 +14,6 @@ import '../core/gateway/fetch_api.dart' show FetchJob;
 import '../core/sync/bulk_targets.dart';
 import '../core/sync/editor_diagnostic.dart';
 import '../core/ports/phone_folders.dart';
-import 'recovery_actions.dart';
 import 'create_folder_dialog.dart';
 import 'downloader_tab.dart';
 import 'rename_dialog.dart';
@@ -42,6 +41,7 @@ import 'update_panel.dart';
 import '../core/update/app_updater.dart';
 import '../core/sync/sync_schedule.dart';
 import '../core/sync/top_folders.dart';
+import '../core/state/model.dart' show terminalStatuses;
 
 String workingCopyDetails(Map<String, dynamic> entry) {
   if ((entry['workingCopies'] as List? ?? []).isEmpty) {
@@ -424,49 +424,13 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
     }
   }
 
-  /// Recover (spec #25): the newest copy, back into the sync folder.
-  Future<void> _recover(Map<String, dynamic> entry) async {
+  /// Dismiss (spec #62): the row goes, and its path is left alone until
+  /// its content changes.
+  Future<void> _dismissRow(Map<String, dynamic> entry) async {
     try {
-      final result = await controller.bulkCommand('recover', [
-        {'path': entry['path'], 'kind': entry['kind']},
-      ]);
-      if (mounted) {
-        showError(context, recoverMessage(result, paused: controller.paused));
-      }
-    } catch (error) {
-      if (mounted) showError(context, 'Could not recover: $error');
-    }
-  }
-
-  /// Dismiss (spec #25): one confirmation, then the confirmed copies only.
-  /// From Select mode the selection ends once the worker answers.
-  Future<void> _dismiss(
-    List<Map<String, dynamic>> entries, {
-    bool selection = false,
-  }) async {
-    if (entries.isEmpty || (selection && _bulkBusy)) return;
-    final epoch = _selectionEpoch;
-    final yes = await confirmDismiss(
-      context,
-      entries,
-      opened: selection ? (dialog) => _deleteDialog = dialog : null,
-    );
-    if (selection) _deleteDialog = null;
-    if (!yes || !mounted) return;
-    if (selection && (!_selecting || epoch != _selectionEpoch)) return;
-    if (selection) setState(() => _bulkBusy = true);
-    try {
-      final result = await controller.bulkCommand(
-        'dismiss',
-        entries.map(dismissTarget).toList(),
-      );
-      if (!mounted) return;
-      showError(context, dismissMessage(result));
-      if (selection && epoch == _selectionEpoch) setState(_clearSelection);
+      controller.command('dismissRow', entry['path'] as String);
     } catch (error) {
       if (mounted) showError(context, 'Could not dismiss: $error');
-    } finally {
-      if (selection && mounted) setState(() => _bulkBusy = false);
     }
   }
 
@@ -802,7 +766,20 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
         showError(context, errors.isEmpty ? 'Nothing was deleted.' : errors);
         return false;
       }
-      _showMovedToTrash(paths, result['at'] as int);
+      if (result['undoable'] == false) {
+        // Never uploaded, or no server Trash (spec #62): deleted, with no
+        // Undo.
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              key: ValueKey('deleted-no-undo'),
+              content: Text('Deleted'),
+            ),
+          );
+      } else {
+        _showMovedToTrash(paths, result['at'] as int);
+      }
       return true;
     } catch (error) {
       if (mounted) showError(context, '$error');
@@ -876,7 +853,7 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
         if (entry['path'] case final String other
             when other != path &&
                 p.posix.dirname(other) == parent &&
-                !terminalDeletionStatuses.contains(entry['status']))
+                !terminalStatuses.contains(entry['status']))
           p.posix.basename((entry['cloudPath'] ?? other) as String),
     };
     final renamed = await showDialog<String>(
@@ -1010,29 +987,18 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
         return current == null ||
             current['synthetic'] == true ||
             current['kind'] != selected['kind'] ||
-            current['selectionVersion'] != selected['selectionVersion'] ||
-            !sameRecoveryCopies(current, selected) ||
-            (dismissOnly(current) && !hasRecoveryCopies(current));
+            current['selectionVersion'] != selected['selectionVersion'];
       });
       if (_selected.length != selectedCount) _selectionEpoch++;
       // Files, folders or a mix take a storage choice (spec #45 R4).
       final storageChoosable =
           _selected.isNotEmpty &&
           _selected.values.every(
-            (entry) =>
-                (entry['kind'] == 'directory' || entry['kind'] == 'file') &&
-                !dismissOnly(entry),
+            (entry) => entry['kind'] == 'directory' || entry['kind'] == 'file',
           );
       // Documents, Music and Videos: never Cloud-only, never deleted
       // (spec #34 P7).
       final topSelected = _selected.keys.any(isTopFolder);
-      // Recovery rows of completed deletions are selectable for Dismiss only.
-      final dismissOnlySelected = _selected.values.any(dismissOnly);
-      final allRecovery =
-          _selected.isNotEmpty && _selected.values.every(hasRecoveryCopies);
-      // Offered only once a recovery row is selected; the bar is unchanged
-      // otherwise (it must fit narrow windows).
-      final anyRecovery = _selected.values.any(hasRecoveryCopies);
       final filtering = libraryFiltersActive(_policy, _search.text);
       return CallbackShortcuts(
         bindings: {
@@ -1396,8 +1362,7 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                     _selected.values.every(
                                       (e) =>
                                           e['kind'] == 'file' &&
-                                          e['viewOnly'] != true &&
-                                          !dismissOnly(e),
+                                          e['viewOnly'] != true,
                                     )
                                 ? () => showMoveFiles(
                                     context,
@@ -1411,28 +1376,12 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                             key: const ValueKey('bulk-delete'),
                             onPressed:
                                 _selected.isNotEmpty &&
-                                    !dismissOnlySelected &&
                                     !topSelected &&
                                     !_bulkBusy
                                 ? () => _applyBulk('delete')
                                 : null,
                             child: const Text('Delete Everywhere'),
                           ),
-                          if (anyRecovery)
-                            FilledButton(
-                              key: const ValueKey('bulk-dismiss'),
-                              onPressed: allRecovery && !_bulkBusy
-                                  ? () => _dismiss(
-                                      _selected.values.toList(),
-                                      selection: true,
-                                    )
-                                  : null,
-                              child: const Text('Dismiss'),
-                            ),
-                          if (dismissOnlySelected && !allRecovery)
-                            const Text(
-                              'Recovery copies can only be dismissed; select them on their own.',
-                            ),
                         ],
                       ),
                     ),
@@ -1531,8 +1480,6 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                             onSelect:
                                 entry['synthetic'] == true ||
                                     unsupported ||
-                                    (dismissOnly(entry) &&
-                                        !hasRecoveryCopies(entry)) ||
                                     path.isEmpty ||
                                     path == '.' ||
                                     path == '/'
@@ -1658,12 +1605,10 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                               folder: action == 'addFolder',
                                             ),
                                           );
-                                        case 'recover':
-                                          unawaited(_recover(entry));
-                                        case 'dismiss':
-                                          unawaited(_dismiss([entry]));
-                                        case 'both':
-                                          controller.command('keepBoth', path);
+                                        case 'dismissRow':
+                                          unawaited(_dismissRow(entry));
+                                        case 'retryRow':
+                                          controller.command('retryRow', path);
                                         case 'details':
                                           final undoWarnings =
                                               editorWarningClaims(
@@ -1681,7 +1626,7 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                                 context,
                                               ),
                                               content: SelectableText(
-                                                'Status: ${entry['status']}\n${entry['conflict'] ?? ''}\nPreserved local copies:\n${(entry['preservedCopies'] as List? ?? []).join('\n')}\nEditor working copies:\n${workingCopyDetails(entry)}\n${artifactSummary(entry) ?? 'Local staging files: ${(entry['localArtifacts'] as Map?) == null ? 'unknown' : 'none'}'}\nLocal temporary/recovery locations:\n${localRecoveryDetails(entry)}\nRemote conflict copy: ${entry['remoteCopy'] ?? 'none'}',
+                                                'Status: ${entry['status']}\n${entry['conflict'] ?? ''}\nEditor working copies:\n${workingCopyDetails(entry)}\n${artifactSummary(entry) ?? 'Local staging files: ${(entry['localArtifacts'] as Map?) == null ? 'unknown' : 'none'}'}\nLocal staging locations:\n${localRecoveryDetails(entry)}',
                                               ),
                                               actions: [
                                                 if (editorDiagnosticsEnabled &&
@@ -1741,7 +1686,7 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                       }
                                     },
                                     itemBuilder: (context) => [
-                                      if (file && !dismissOnly(entry))
+                                      if (file)
                                         PopupMenuItem(
                                           value: 'move',
                                           enabled:
@@ -1751,20 +1696,6 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                               entry['viewOnly'] != true,
                                           child: const Text('Move to…'),
                                         ),
-                                      if (hasRecoveryCopies(entry)) ...[
-                                        PopupMenuItem(
-                                          key: ValueKey('recover:$path'),
-                                          value: 'recover',
-                                          enabled: canRecover(entry),
-                                          child: const Text('Recover'),
-                                        ),
-                                        PopupMenuItem(
-                                          key: ValueKey('dismiss:$path'),
-                                          value: 'dismiss',
-                                          child: const Text('Dismiss'),
-                                        ),
-                                        const PopupMenuDivider(),
-                                      ],
                                       // Documents, Music and Videos always
                                       // stay; their menu holds the choice
                                       // for what is inside (decision #163).
@@ -1831,30 +1762,35 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                                       // left to delete everywhere.
                                       if (!unsupported &&
                                           !isTopFolder(path) &&
-                                          offersDeleteEverywhere(entry) &&
-                                          !(dismissOnly(entry) &&
-                                              hasRecoveryCopies(entry)))
-                                        const PopupMenuItem(
-                                          value: 'delete',
-                                          child: Text('Delete everywhere'),
-                                        ),
-                                      if (entry['conflict'] != null &&
-                                          file &&
-                                          entry['canRecoverLocalVariants'] ==
-                                              true)
+                                          offersDeleteEverywhere(entry))
                                         PopupMenuItem(
-                                          value: 'both',
+                                          key: ValueKey('delete:$path'),
+                                          value: 'delete',
                                           child: Text(
-                                            entry['expectedPresent'] == true
-                                                ? 'Keep both versions'
-                                                : 'Recover local edits as new files',
+                                            tooLarge(entry)
+                                                ? 'Delete'
+                                                : 'Delete everywhere',
                                           ),
+                                        ),
+                                      // Every attention row can be cleared
+                                      // (spec #62): Dismiss removes the row
+                                      // and leaves the path alone until it
+                                      // changes.
+                                      if (offersRetry(entry))
+                                        PopupMenuItem(
+                                          key: ValueKey('retry:$path'),
+                                          value: 'retryRow',
+                                          child: const Text('Retry'),
+                                        ),
+                                      if (offersDismiss(entry))
+                                        PopupMenuItem(
+                                          key: ValueKey('dismiss:$path'),
+                                          value: 'dismissRow',
+                                          child: const Text('Dismiss'),
                                         ),
                                       const PopupMenuItem(
                                         value: 'details',
-                                        child: Text(
-                                          'Details and preserved copies',
-                                        ),
+                                        child: Text('Details'),
                                       ),
                                     ],
                                   ),

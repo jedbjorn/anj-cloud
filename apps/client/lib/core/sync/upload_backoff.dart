@@ -166,6 +166,13 @@ class UploadBackoff {
     return hold.status;
   }
 
+  /// The limit [path] was refused against (its "This device only (over N
+  /// MB)" badge, spec #62); null when it is not refused or none is known.
+  int? refusedLimit(String path) {
+    final hold = _holds[path];
+    return hold != null && hold.refused ? hold.limit : null;
+  }
+
   /// The upload of [path] succeeded.
   void succeeded(String path) => _holds.remove(path);
 

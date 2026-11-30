@@ -1,4 +1,5 @@
 import '../design/badge_palette.dart';
+import '../core/state/model.dart' show sizeLabel, terminalStatuses;
 import '../core/sync/entry_projection.dart' show releaseWaitsForUpload;
 import '../core/sync/sync_schedule.dart';
 
@@ -137,28 +138,27 @@ bool hasEditing(Map<String, dynamic> entry) =>
     ) ||
     entry['finishPending'] == true;
 
-const terminalDeletionStatuses = {
-  'deleted',
-  'deleted remotely',
-  'removed locally',
-};
-
-/// A completed deletion with no pending operation. It is never Queued.
+/// A completed deletion (spec #62: its row is gone with the pass that made
+/// it; one still projected is never shown or Queued).
 bool isTerminalDeletion(Map<String, dynamic> entry) =>
-    terminalDeletionStatuses.contains(entry['status']) &&
-    entry['syncPending'] != true &&
-    entry['finishPending'] != true;
+    terminalStatuses.contains(entry['status']);
 
-/// Bytes that existed only on this device remain in a retained copy.
-bool hasRecoveryCopy(Map<String, dynamic> entry) =>
-    entry['hasRecovery'] == true ||
-    (entry['preservedCopies'] as List? ?? []).isNotEmpty;
+/// A file the server refused for its size (spec #62): "This device only",
+/// not a warning. It can be deleted, and uploads by itself if the limit
+/// grows.
+bool tooLarge(Map<String, dynamic> entry) => entry['tooLarge'] is Map;
+
+/// The badge of a [tooLarge] file: "This device only (over 64 MB)".
+String deviceOnlyLabel(Map<String, dynamic> entry) {
+  final limit = (entry['tooLarge'] as Map?)?['limit'];
+  return limit is int
+      ? 'This device only (over ${sizeLabel(limit)})'
+      : 'This device only';
+}
 
 bool hasQueuedWork(Map<String, dynamic> entry) {
   final status = (entry['status'] as String? ?? '').toLowerCase();
-  if (entry['syncPending'] == true ||
-      entry['finishPending'] == true ||
-      entry['kind'] == 'unsupported') {
+  if (entry['syncPending'] == true || entry['finishPending'] == true) {
     return true;
   }
   if (isTerminalDeletion(entry)) return false;
@@ -170,10 +170,12 @@ bool hasQueuedWork(Map<String, dynamic> entry) {
 
 /// Row badges in precedence order, highest first (decision #60).
 enum RowBadge {
-  recoveryCopy('Recovery copy', BadgeTone.recovery),
   conflict('Conflict', BadgeTone.attention),
   needsAttention('Needs attention', BadgeTone.attention),
   editing('Editing', BadgeTone.editing),
+
+  /// Too large for the server (spec #62); [badgeLabel] adds the limit.
+  deviceOnly('This device only', BadgeTone.local),
   queued('Queued', BadgeTone.plain),
   cloud('Cloud', BadgeTone.cloud),
   local('Local', BadgeTone.local);
@@ -188,22 +190,27 @@ enum RowBadge {
 /// The single badge a row shows: the first that applies, in [RowBadge] order.
 /// Needs attention uses the amber bar's predicate ([hasProblem]), so a file
 /// refused as too large is never shown as Queued (SC-033).
-RowBadge rowBadge(Map<String, dynamic> entry) =>
-    isTerminalDeletion(entry) && hasRecoveryCopy(entry)
-    ? RowBadge.recoveryCopy
-    : hasConflict(entry)
+RowBadge rowBadge(Map<String, dynamic> entry) => hasConflict(entry)
     ? RowBadge.conflict
     : hasProblem(entry)
     ? RowBadge.needsAttention
     : hasEditing(entry)
     ? RowBadge.editing
+    : tooLarge(entry)
+    ? RowBadge.deviceOnly
     : hasQueuedWork(entry)
     ? RowBadge.queued
     : entry['effectiveRetention'] == 'cloud'
     ? RowBadge.cloud
     : RowBadge.local;
 
-String fileBadge(Map<String, dynamic> entry) => rowBadge(entry).label;
+/// The badge text: [RowBadge.label], with the limit for a too-large file.
+String badgeLabel(Map<String, dynamic> entry) {
+  final badge = rowBadge(entry);
+  return badge == RowBadge.deviceOnly ? deviceOnlyLabel(entry) : badge.label;
+}
+
+String fileBadge(Map<String, dynamic> entry) => badgeLabel(entry);
 
 String libraryStatus(Map<String, dynamic> entry) {
   final errors = entry['presentationErrors'] as List? ?? [];
@@ -262,15 +269,13 @@ String? artifactSummary(Map<String, dynamic> entry) {
 bool needsAttention(Map<String, dynamic> entry) =>
     entry['finishPending'] == true || hasProblem(entry);
 
-/// [needsAttention] apart from a pending finish: conflicts, recovery copies,
-/// and failed, refused, too-large or unsupported files.
+/// [needsAttention] apart from a pending finish: conflicts and failed or
+/// refused files. A file too large for the server is "This device only"
+/// (spec #62), and unsupported items have no row.
 bool hasProblem(Map<String, dynamic> entry) {
+  if (tooLarge(entry)) return false;
   if (hasConflict(entry) ||
-      entry['kind'] == 'unsupported' ||
-      entry['hasRecovery'] == true ||
-      (entry['presentationErrors'] as List? ?? []).isNotEmpty ||
-      (entry['preservedCopies'] as List? ?? []).isNotEmpty ||
-      (entry['localArtifacts'] as Map?)?['uncertain'] == true) {
+      (entry['presentationErrors'] as List? ?? []).isNotEmpty) {
     return true;
   }
   final status = (entry['status'] as String? ?? '').toLowerCase();
@@ -295,24 +300,36 @@ Iterable<String> ancestors(String path) sync* {
   }
 }
 
+/// Deleted means gone (spec #62): a deletion queued here leaves the
+/// Library at once (spec #44), and a completed one is never shown, whatever
+/// private copies it may still have held. So a deleted folder keeps no
+/// "Folder context" row: those exist only above a visible row.
 bool visibleInLibrary(Map<String, dynamic> entry) {
-  final status = entry['status'];
-  // Deleted and not yet sent (spec #44): gone from the library at once.
   if (entry['deleteQueued'] == true && !hasConflict(entry)) return false;
-  final completedDeletion = [
-    'deleted',
-    'deleted remotely',
-    'removed locally',
-  ].contains(status);
-  return !completedDeletion ||
-      hasConflict(entry) ||
-      hasEditing(entry) ||
-      entry['syncPending'] == true ||
-      entry['hasRecovery'] == true ||
-      (entry['preservedCopies'] as List? ?? []).isNotEmpty ||
-      ((entry['localArtifacts'] as Map?)?['count'] as int? ?? 0) > 0 ||
-      (entry['localArtifacts'] as Map?)?['uncertain'] == true;
+  return !isTerminalDeletion(entry) && entry['kind'] != 'unsupported';
 }
+
+/// A failed or held row offers Retry (spec #62): the path is read again at
+/// once, held uploads included.
+bool offersRetry(Map<String, dynamic> entry) =>
+    entry['synthetic'] != true &&
+    hasProblem(entry) &&
+    !hasConflict(entry) &&
+    !hasEditing(entry) &&
+    entry['finishPending'] != true &&
+    entry['cantSyncName'] != true;
+
+/// A row that needs attention offers Dismiss (spec #62: every remaining
+/// amber or error row can be cleared), unless it has its own clearing
+/// action: Finish editing for an edit, Rename and Delete for a name that
+/// cannot sync. A file open in another app clears by itself when closed.
+bool offersDismiss(Map<String, dynamic> entry) =>
+    entry['synthetic'] != true &&
+    hasProblem(entry) &&
+    !hasEditing(entry) &&
+    entry['finishPending'] != true &&
+    entry['cantSyncName'] != true &&
+    entry['status'] != 'Open in another app: syncs when it is closed';
 
 class LibraryRow {
   const LibraryRow(

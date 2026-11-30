@@ -62,8 +62,6 @@ Future<Map<String, Object?>> projectEntry(
       if (copy['detailsOnlyMissingArtifact'] case final String id) id,
   };
   final errors = {
-    // Too large for the server: shown, and amber, until the file changes.
-    if (isSizeRefusal(entry.status)) entry.status,
     // A name no rule resolves (spec #49 residual row): amber, with Rename.
     if (isCantSyncName(entry.status)) entry.status,
     // Open in another app without read sharing (SC-048 F5): amber until
@@ -143,18 +141,19 @@ Future<Map<String, Object?>> projectEntry(
         entry.kind == ItemKind.file &&
         ((entry.localHash != null && entry.localHash != entry.baselineHash) ||
             operations.any((operation) => operation.kind == 'upload'))
-    ..['hasRecovery'] = operations.any(
-      (operation) => operation.kind == 'retained',
-    )
     ..['localArtifacts'] = engine.localArtifacts(
       entry.path,
       detailsOnlyMissingArtifacts: detailsOnlyArtifacts,
     )
-    // Retained recovery copies Recover and Dismiss act on (spec #25).
-    ..['recoveryCopies'] = engine.recovery.describe(entry.path)
-    ..['canRecoverLocalVariants'] = await engine.canRecoverLocalVariants(
-      entry.path,
-    )
+    // Too large for the server (spec #62): "This device only (over N MB)",
+    // not a warning; it uploads by itself if the limit grows.
+    ..['tooLarge'] = isSizeRefusal(entry.status)
+        ? {
+            'limit':
+                engine.uploads.refusedLimit(entry.path) ??
+                engine.cloud.uploadLimit,
+          }
+        : null
     // Directory sharing (spec #26): the incoming share mounted at this row,
     // View only scope and the names this account's folder is shared with.
     ..['incomingShare'] = engine.incoming[entry.path]?.toJson()

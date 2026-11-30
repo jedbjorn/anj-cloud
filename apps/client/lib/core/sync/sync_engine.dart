@@ -37,6 +37,7 @@ import '../local/root_tree.dart';
 import '../gateway/sharing.dart';
 import 'staging_release.dart';
 import 'sync_activity.dart';
+import 'sync_cleanup.dart';
 import 'top_folders.dart';
 import 'upload_backoff.dart';
 
@@ -101,7 +102,22 @@ class SyncEngine {
     artifacts.finishInterruptedMoves();
     // An add copy the process did not finish (spec #43 Interruption).
     FileAdder.sweep(this);
+    // Spec #62 One-Time Purge: on the first open after the upgrade, before
+    // any pass; resumable, and never run again once finished.
+    cleanup.purgeOnce();
   }
+
+  /// Deleted means gone, no stuck rows (spec #62): terminal rows and the
+  /// private copies they own go in the pass that made them terminal.
+  late final SyncCleanup cleanup = SyncCleanup(this);
+
+  /// Paths left alone until their content changes (spec #62): a dismissed
+  /// row, a cloud-deleted folder kept here only for excluded files.
+  late final IgnoredPaths ignored = IgnoredPaths(manifest);
+
+  /// This device's name in a conflict copy's name (spec #62): the worker
+  /// sets the pairing label; the host name otherwise.
+  String deviceName = Platform.localHostname;
 
   /// Leftovers of interrupted installs removed at start (test seam).
   late final List<String> interruptedInstalls;
@@ -124,7 +140,8 @@ class SyncEngine {
   final Set<String> localDirectories = {};
   final Map<String, String?> localIdentities = {};
   late final Artifacts artifacts = Artifacts(manifest, tree);
-  late final Evictions evictions = Evictions(manifest, tree, cloud, artifacts);
+  late final Evictions evictions = Evictions(manifest, tree, cloud, artifacts)
+    ..discard = cleanup.discard;
   late final EditCompletion editing = EditCompletion(
     manifest,
     tree,
@@ -1004,6 +1021,210 @@ class SyncEngine {
     manifest.save();
   }
 
+  /// A deleted folder this device could not remove yet (a file in it is
+  /// open): information only, retried every pass.
+  static const deletingHereStatus = 'Deleting here once nothing holds it open';
+
+  /// Receiving a shared folder whose name a never-synchronized folder here
+  /// holds: that folder moves aside first (spec #62), retried every pass.
+  static const shareNamePendingStatus =
+      'Receiving a shared folder: the folder here of the same name moves aside first';
+
+  /// Spec #62 at the end of every pass: rows in a terminal state (and rows
+  /// of unsupported item kinds, which never keep one) go with every private
+  /// copy they own, any Recovery copy a live row still lists goes, and names
+  /// a held handle kept last time are retried.
+  void clearTerminalRows() {
+    cleanup.dropRecoveryCopies();
+    cleanup.clearTerminal(
+      also: (entry) => entry.kind == ItemKind.unsupported,
+      removedPaths: _forgetRows,
+    );
+    cleanup.drainPending();
+  }
+
+  void _forgetRows(Iterable<String> paths) {
+    for (final path in paths) {
+      uploads.forget(path);
+      _dirty.remove(path);
+      _missingSince.remove(path);
+      _lossNoted.remove(path);
+      waitingForNetwork.remove(path);
+    }
+  }
+
+  /// The name this device's version of [path] takes beside the cloud's in a
+  /// conflict (spec #62, decision #211): `stem (conflict device
+  /// yyyy-mm-dd).ext`, numbered on a clash; free here, in the cloud listing
+  /// [remote] and in the manifest.
+  String conflictName(
+    String path, {
+    bool folder = false,
+    Map<String, RemoteItem> remote = const {},
+  }) {
+    final parent = p.posix.dirname(path);
+    final name = p.posix.basename(path);
+    final ext = folder ? '' : p.posix.extension(name);
+    final stem = name.substring(0, name.length - ext.length);
+    final device = deviceName
+        .replaceAll(RegExp(r'[^\p{L}\p{N} ._-]', unicode: true), '-')
+        .trim();
+    final now = wallClock();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final date = '${now.year}-${two(now.month)}-${two(now.day)}';
+    final label = [
+      'conflict',
+      if (device.isNotEmpty)
+        device.length > 40 ? device.substring(0, 40).trim() : device,
+      date,
+    ].join(' ');
+    for (var n = 1; ; n++) {
+      final candidate = '$stem ($label${n == 1 ? '' : ' $n'})$ext';
+      final at = parent == '.' ? candidate : '$parent/$candidate';
+      if (!manifest.entries.containsKey(at) &&
+          !remote.containsKey(at) &&
+          FileSystemEntity.typeSync(
+                p.join(tree.root.path, at),
+                followLinks: false,
+              ) ==
+              FileSystemEntityType.notFound) {
+        return at;
+      }
+    }
+  }
+
+  /// Ends editor session [work] of [entry] (a deletion won, or an edit to a
+  /// View only file was discarded, spec #62): the session and its private
+  /// copies go; the row is read again.
+  void _endWorkingSession(Operation work, Entry entry) {
+    final staged = work.staged;
+    manifest.operations.remove(work.id);
+    if (entry.workingCopy == staged) entry.workingCopy = null;
+    manifest.save();
+    if (staged != null) cleanup.discard([staged]);
+    if (entry.status.startsWith('Working') ||
+        entry.status.startsWith('Cloud pending: editor working copies')) {
+      entry.status = entry.expectedPresent ? 'current local' : 'cloud-only';
+    }
+    markDirty(entry.path);
+  }
+
+  /// The editor copy [file] of [work] (bytes [hash]) becomes a new file
+  /// beside [entry] under its conflict name (spec #62: Keep both, done
+  /// automatically); the session then ends.
+  void _editorCopyAside(Operation work, Entry entry, File file, String hash) {
+    final copy = artifacts.reserve(work.path, 'conflict-edited-copy');
+    final copied = tree.native.copyAndHash(
+      tree.stageFd,
+      p.basename(file.path),
+      copy,
+      purpose: 'conflict',
+    );
+    if (copied != hash) {
+      cleanup.discard([tree.durablePath(copy)]);
+      throw const CloudFailure(
+        'The edited copy is still changing. Retried when its save finishes.',
+      );
+    }
+    artifacts.complete(copy, hash: copied);
+    final aside = conflictName(work.path);
+    installOwned(aside, copy);
+    // The new file's own staging record goes with its row, like a
+    // download's; nothing else holds these bytes.
+    markDirty(aside);
+    _endWorkingSession(work, entry);
+  }
+
+  /// Removes everything still here beneath the deleted folder [folder]
+  /// (spec #62), deepest first: files move into private staging, where
+  /// their rows' cleanup deletes them; folders are removed once empty. An
+  /// excluded name is left alone (and keeps its folders).
+  void _removeLocalSubtree(String folder, Map<String, LocalItem> local) {
+    final inside =
+        local.values.where((item) => p.posix.isWithin(folder, item.path)).toList()
+          ..sort((a, b) => b.path.length.compareTo(a.path.length));
+    for (final item in inside) {
+      final entry = manifest.entries.putIfAbsent(
+        item.path,
+        () => _firstRow(item.path, item.kind),
+      );
+      if (item.kind == ItemKind.file) {
+        if (!isTerminalStatus(entry.status) || entry.expectedPresent) {
+          removeLocalFile(entry, status: 'deleted remotely');
+        }
+        local.remove(item.path);
+        continue;
+      }
+      if (item.kind == ItemKind.directory && item.identity != null) {
+        try {
+          tree.removeEmptyDirectory(item.path, item.identity!);
+          local.remove(item.path);
+        } on FileSystemException {
+          // Holds an excluded file: left with it, and never uploaded again
+          // until something that syncs appears in it.
+          ignored.add(item.path, folder: true);
+        }
+      }
+      entry
+        ..etag = null
+        ..expectedPresent = false
+        ..status = 'deleted remotely';
+    }
+    manifest.save();
+  }
+
+  /// Moves this device's item at [path] (still [here]) aside to its conflict
+  /// name (spec #62): it is a new, ordinary item there, which the next pass
+  /// uploads. Returns the new path.
+  String setAsideAsConflict(
+    String path,
+    LocalItem here, {
+    Map<String, RemoteItem> remote = const {},
+  }) {
+    final identity = here.identity;
+    if (identity == null) {
+      throw const FileSystemException(
+        'The item changed while it was being set aside; retried next pass.',
+      );
+    }
+    final aside = conflictName(
+      path,
+      folder: here.kind == ItemKind.directory,
+      remote: remote,
+    );
+    tree.native.checkRoot(tree.fd, tree.root.path);
+    tree.native.renameExclusive(tree.fd, path, aside, identity);
+    if (_watching && _view != null) {
+      _drop(path);
+      watcher!.retainUnder(path, const {});
+      _rescan(const {}, {aside});
+    }
+    markDirty(aside, descendants: true);
+    return aside;
+  }
+
+  /// Installs [copy] at [path] in place of the file there: the old file is
+  /// moved into private staging and deleted at once (no Recovery copy,
+  /// spec #62); a crash between the two leaves a copy the next pass deletes.
+  void replaceOwned(Entry entry, File copy) {
+    final before = entry.preservedCopies.length;
+    preserve(entry);
+    final preserved = entry.preservedCopies.skip(before).toList();
+    installOwned(entry.path, copy);
+    cleanup.discard(preserved);
+  }
+
+  /// Removes this device's file at [entry]'s path for a deletion or a
+  /// discarded edit (spec #62): it moves into private staging, where the
+  /// row's cleanup deletes it.
+  void removeLocalFile(Entry entry, {required String status}) {
+    preserve(entry);
+    entry
+      ..etag = null
+      ..expectedPresent = false
+      ..status = status;
+  }
+
   bool rootAvailable() {
     try {
       tree.native.checkRoot(tree.fd, tree.root.path);
@@ -1069,6 +1290,7 @@ class SyncEngine {
       }
       candidates = await _tick(audit, between, remote);
       _recordMountIdentities();
+      clearTerminalRows();
     } finally {
       _inPass = false;
       _reconciling = false;
@@ -1111,6 +1333,10 @@ class SyncEngine {
   };
   static String _localSignature(LocalItem item) =>
       '${item.kind.name}|${item.identity}|${item.scanStamp}|${item.hash}';
+
+  /// A cloud item as Dismiss records it: a new version or type ends it.
+  static String remoteSignature(RemoteItem item) =>
+      '${item.kind.name}|${item.etag}';
 
   bool _blocks(Entry? entry) =>
       entry != null &&
@@ -1273,35 +1499,13 @@ class SyncEngine {
   }
 
   /// A file this client never synchronized left the root, and the listing
-  /// shows the cloud does not have it. Existing rules decide the outcome:
-  /// an entry without a version that is removed locally becomes the
-  /// terminal "removed locally" (see the local scan), and a staging copy
-  /// the server does not provably hold is retained as a recovery copy,
-  /// never queued (decision #37). So the pending upload is cancelled; its
-  /// complete snapshot, the only remaining copy of those bytes, is kept as
-  /// a recovery copy; without one the row simply ends.
+  /// shows the cloud does not have it: it was simply removed (spec #62). The
+  /// pending upload is cancelled and the row is terminal; its cleanup
+  /// deletes the upload snapshot with every other private copy.
   void _settleUnsyncedRemoval(Entry entry) {
     uploads.forget(entry.path);
     final op = operation(entry.path, 'upload');
-    if (op != null) {
-      final staged = op.staged;
-      if (staged != null &&
-          op.hash != null &&
-          artifacts.resolve(staged).existsSync() &&
-          !manifest.operations.values.any(
-            (o) => o.kind == 'retained' && o.staged == staged,
-          )) {
-        final retained = Operation(
-          uniqueId(),
-          'retained',
-          entry.path,
-          staged: staged,
-          hash: op.hash,
-        )..data = {'unsyncedRemoval': true};
-        manifest.operations[retained.id] = retained;
-      }
-      manifest.operations.remove(op.id);
-    }
+    if (op != null) manifest.operations.remove(op.id);
     entry.expectedPresent = false;
     entry.status = 'removed locally';
     manifest.save();
@@ -1328,9 +1532,8 @@ class SyncEngine {
       // Every row keeps its cloud file ID, folders too: a cloud move pairs
       // by it (spec #33 I2).
       // A retained-editor rename keeps its original file identity while
-      // pending, including when recovery is needed after a replacement.
-      if (entry.conflict != _editorRenameIdentityConflict &&
-          operation(item.path, 'move')?.data['editorRecords'] == null) {
+      // pending.
+      if (operation(item.path, 'move')?.data['editorRecords'] == null) {
         entry.fileId = item.fileId;
       }
       entry.cloudName = names.listedCloudNames[item.path];
@@ -2057,13 +2260,13 @@ class SyncEngine {
         }
       }
       if (!moved) {
-        conflict(
-          manifest.entries.putIfAbsent(
-            mount,
-            () => Entry(mount, ItemKind.directory),
-          ),
-          'A folder shared with you has the name of a folder here that was never synchronized. Rename this folder to receive the share.',
-        );
+        // Retried every pass; never a conflict (spec #62).
+        manifest.entries
+                .putIfAbsent(mount, () => Entry(mount, ItemKind.directory))
+                .status =
+            shareNamePendingStatus;
+        manifest.save();
+        _dirty.add(mount);
         continue;
       }
       for (final op
@@ -2481,11 +2684,6 @@ class SyncEngine {
   /// Documents are not about the settle time).
   static Duration? debugTopDeleteSettleAll;
 
-  /// Test seam: deletion-produced copies stay Recovery rows as before spec
-  /// #44, for tests of the release rules and the Recover and Dismiss
-  /// primitives that conflict and eviction copies still use.
-  static bool debugDeletionRecoveryRows = false;
-
   /// When a pass last found an item of each top folder newly missing.
   final Map<String, Duration> _topLastLoss = {};
 
@@ -2580,6 +2778,13 @@ class SyncEngine {
 
   /// A held deletion is waiting (see [_holdTopDeletion]).
   bool _deletesHeld = false;
+
+  /// Folders deleted this pass, here or in the cloud (spec #62): everything
+  /// beneath them goes too, unsynchronized and changed items included.
+  final Set<String> _deletedFolders = {};
+
+  bool _underDeletedFolder(String path) =>
+      _deletedFolders.any((folder) => p.posix.isWithin(folder, path));
 
   /// When the earliest held deletion may be sent, from now; null without.
   Duration? _heldDeletionDue() {
@@ -2841,10 +3046,6 @@ class SyncEngine {
       manifest.operations.values.where((o) => o.kind == 'move');
 
   static String _moveTarget(Operation op) => op.data['to'] as String;
-
-  static const _editorRenameIdentityConflict =
-      'The original cloud file could not be verified for this rename. '
-      'The renamed Local file and its editor recovery records were kept.';
 
   /// Nothing under [path] is in flight or in conflict, apart from removals
   /// never sent and records proved safe to carry.
@@ -3749,11 +3950,15 @@ class SyncEngine {
           entry.conflict == null &&
           current != null &&
           (originalId == null || current.fileId != originalId)) {
-        // Keep the original row and its recovery records. Abandoning as a
-        // local removal would infer a delete at the replacement's name.
-        entry.expectedPresent = local.containsKey(from);
+        // The cloud file at the old name is another file now (spec #62:
+        // never a conflict). The renamed Local file is an ordinary new item
+        // at its new name, uploaded there (numbered if the name is taken);
+        // the cloud's file at the old name comes here as itself. Never read
+        // as a local removal, which would delete that other file.
+        entry
+          ..expectedPresent = local.containsKey(from)
+          ..refreshRemote = true;
         if (!entry.expectedPresent) entry.localIdentity = null;
-        conflict(entry, _editorRenameIdentityConflict);
         _abandonMove(op, local);
         continue;
       }
@@ -4793,9 +4998,15 @@ class SyncEngine {
             !isSyncExcluded(v.key) &&
             !pendingFolder(v.key) &&
             !_temporary(v.value) &&
-            !_phoneHidden(v.key),
+            !_phoneHidden(v.key) &&
+            // Sockets, FIFOs and devices are ignored without a row and
+            // never count as a removal (spec #62).
+            v.value.kind != ItemKind.unsupported,
       ),
     );
+    // A dismissed row, or a cloud-deleted folder kept only for excluded
+    // files: left alone until its content changes (spec #62).
+    ignored.filterLocal(local, rawLocal, _localSignature);
     // A temporary file keeps no row (decision #195), even while it stays on
     // disk: a row an earlier client left for it (a #120 hold) ends on the
     // first pass (spec #49 AC8). Local bookkeeping only: the file is never
@@ -4860,48 +5071,48 @@ class SyncEngine {
         finish(op);
       }
     }
-    for (final retained
-        in manifest.operations.values
-            .where((o) => o.kind == 'retained')
-            .toList()) {
-      final entry = manifest.entries[retained.path];
-      if (entry == null ||
-          entry.conflict != null ||
-          retained.staged == null ||
-          retained.hash == null) {
-        continue;
-      }
-      // A kept upload snapshot can be large: re-read it only if its staged
-      // file changed since it was written (SC-028).
-      if (retained.data['unsyncedRemoval'] == true &&
-          _stagedIntact(retained.staged!, retained.hash!)) {
-        continue;
-      }
-      final file = artifacts.resolve(retained.staged!);
-      if (file.existsSync() &&
-          await fileHash(file, 'retained-check') != retained.hash) {
-        final status = entry.status;
-        conflict(entry, preservedChangedConflict);
-        // A completed deletion stays completed; its copy is a recovery copy
-        // whose differing bytes remain recoverable through the conflict.
-        if (const {
-          'deleted',
-          'deleted remotely',
-          'removed locally',
-        }.contains(status)) {
-          entry.status = status;
-          manifest.save();
-        }
-      }
-    }
-    for (final item in local.values) {
-      final entry = manifest.entries.putIfAbsent(
+    for (final item in local.values.toList()) {
+      var entry = manifest.entries.putIfAbsent(
         item.path,
         () => _firstRow(item.path, item.kind),
       );
       if (entry.kind != item.kind) {
-        conflict(entry, 'Local item type changed; review both versions.');
-        continue;
+        if (entry.etag == null) {
+          // Never synchronized: simply the new item.
+          manifest.entries[item.path] = entry = _firstRow(
+            item.path,
+            item.kind,
+          );
+        } else {
+          // The local item type changed (spec #62): the cloud item keeps
+          // the name and comes back; the local item becomes a conflict copy
+          // beside it, an ordinary new item.
+          try {
+            setAsideAsConflict(item.path, item);
+            local.removeWhere((path, _) => withinOrAt(item.path, path));
+            // What was beneath the cloud's item comes back from the cloud,
+            // never read as a removal; anything new went aside with it.
+            for (final row
+                in manifest.entries.values
+                    .where((e) => withinOrAt(item.path, e.path))
+                    .toList()) {
+              if (row.etag == null && row.path != item.path) {
+                manifest.entries.remove(row.path);
+                continue;
+              }
+              row
+                ..expectedPresent = false
+                ..localIdentity = null
+                ..refreshRemote = true
+                ..status = 'queued';
+            }
+          } on FileSystemException catch (error) {
+            entry.status = 'pending: $error';
+            _dirty.add(item.path);
+          }
+          manifest.save();
+          continue;
+        }
       }
       entry.localHash = item.hash;
       entry.size = item.size;
@@ -4926,10 +5137,6 @@ class SyncEngine {
           item.stampedAt,
           item.stampFinal,
         );
-      }
-      if (item.kind == ItemKind.unsupported) {
-        entry.status = 'unsupported';
-        continue;
       }
       if (entry.conflict == null &&
           item.kind == ItemKind.file &&
@@ -4987,6 +5194,10 @@ class SyncEngine {
       if (entry.expectedPresent &&
           !local.containsKey(entry.path) &&
           entry.conflict == null &&
+          // An unsupported item at its name never counts as a removal.
+          rawLocal[entry.path]?.kind != ItemKind.unsupported &&
+          // Dismissed: left alone until it changes (spec #62).
+          !ignored.contains(entry.path) &&
           !movingFrom.any((from) => withinOrAt(from, entry.path)) &&
           !_parkedOrWaiting(entry.path)) {
         // A partial pass can see a rename's old side before its new side
@@ -5072,6 +5283,7 @@ class SyncEngine {
         (v) => !isSyncExcluded(v.key) && !pendingFolder(v.key),
       ),
     );
+    ignored.filterRemote(remote, remoteSignature);
     // Permissions and share state first: delete and editing intents below
     // already need them, and a permission change alone changes no version.
     for (final item in remote.values) {
@@ -5156,11 +5368,12 @@ class SyncEngine {
           confirmArtifacts(op.path, op.hash!, current.etag);
           finish(op);
         } else {
-          entry.remoteCopy = tree.durablePath(proof);
-          conflict(
-            entry,
-            'Cloud content differs from the interrupted upload. Both versions are retained.',
-          );
+          // Another version reached the cloud meanwhile: an edit on both
+          // sides (spec #62). The interrupted upload ends; the pass below
+          // keeps both automatically from the file as it stands now.
+          finish(op);
+          entry.refreshRemote = true;
+          cleanup.discard([tree.durablePath(proof)]);
         }
       } on TransfersHeld {
         // The recovery download waits for Wi-Fi like any other (#108 Q4).
@@ -5216,7 +5429,9 @@ class SyncEngine {
       }
       if (hash == work.hash) continue;
       if (viewOnly(work.path)) {
-        conflict(entry, viewOnlyConflict);
+        // An edit to a View only file is discarded (spec #62): the editor
+        // copy goes; the file here stays the cloud's version.
+        _endWorkingSession(work, entry);
         continue;
       }
       final current = remote[work.path];
@@ -5233,16 +5448,27 @@ class SyncEngine {
         // and a verified Local counterpart at the new name.
         continue;
       }
-      if (operation(work.path, 'delete') != null ||
-          current?.etag != work.expectedEtag ||
+      if (operation(work.path, 'delete') != null || current == null) {
+        // A deletion beats the edit (spec #62): the editor copy goes with
+        // the file.
+        _endWorkingSession(work, entry);
+        continue;
+      }
+      if (current.etag != work.expectedEtag ||
           (here != null &&
               here.hash != work.hash &&
               here.hash != hash &&
               !(editorMove && here.hash == entry.baselineHash))) {
-        conflict(
-          entry,
-          'Working copy meets another edit or deletion. All copies retained.',
-        );
+        // Edited here and elsewhere (spec #62): the editor copy's version
+        // goes beside the file as a conflict copy, an ordinary new file;
+        // the file keeps the cloud's (or this device's other) version.
+        try {
+          _editorCopyAside(work, entry, file, hash);
+        } on Exception catch (error) {
+          entry.status = 'Working edit pending: $error';
+          work.data['presentationError'] = entry.status;
+          manifest.save();
+        }
         continue;
       }
       try {
@@ -5304,9 +5530,9 @@ class SyncEngine {
           ItemKind.file,
           version,
           size: uploadSize,
-          fileId: current?.fileId,
-          permissions: current?.permissions,
-          shared: current?.shared ?? false,
+          fileId: current.fileId,
+          permissions: current.permissions,
+          shared: current.shared,
         );
         manifest.save();
         if (_watching && _view != null) {
@@ -5352,6 +5578,7 @@ class SyncEngine {
     // Directory creates precede child transfers. Deletes are handled as whole
     // user intents, including descendants, before ordinary file reconciliation.
     _deletesHeld = false;
+    _deletedFolders.clear();
     final keptForShares = <String>{};
     for (final op
         in manifest.operations.values.where((o) => o.kind == 'delete').toList()
@@ -5429,10 +5656,21 @@ class SyncEngine {
         continue;
       }
       if (_holdTopDeletion(op, entry)) continue;
+      if (op.expectedEtag == null || entry.etag == null) {
+        // Never uploaded (spec #62): simply removed here; the cloud, which
+        // never had it, is not asked (an item of the same name there is
+        // another item).
+        acknowledgeDelete(entry, op, local, versionKnown: false);
+        if (entry.kind == ItemKind.directory) _deletedFolders.add(op.path);
+        continue;
+      }
       if (current == null) {
         // Already gone before this client's delete ran: whichever version
         // was deleted is unknown, so preserved copies are retained.
-        if (entry.kind == ItemKind.directory) _markUnknownDeletion(op.path);
+        if (entry.kind == ItemKind.directory) {
+          _markUnknownDeletion(op.path);
+          _deletedFolders.add(op.path);
+        }
         acknowledgeDelete(entry, op, local, versionKnown: false);
         continue;
       }
@@ -5455,74 +5693,26 @@ class SyncEngine {
         _dirty.add(op.path);
         continue;
       }
-      if (current.etag != op.expectedEtag) {
-        conflict(entry, 'Delete/edit conflict: remote content changed.');
-        continue;
-      }
+      // A deletion beats edits (spec #62, decision #211): an edit in the
+      // cloud since the delete was made, or a folder whose cloud copy has
+      // changed, new, excluded or unsynchronized descendants, is deleted as
+      // it stands now. Only a change racing this very request is refused,
+      // and the next pass sends it again against the newer version.
+      op.expectedEtag = current.etag;
       try {
         if (entry.kind == ItemKind.directory) {
-          final excludedBaseline = (op.data['excludedSubtreeVersions'] as Map?)
-              ?.cast<String, String>();
-          final actualExcluded = Map<String, String>.fromEntries(
-            rawRemote.entries
-                .where(
-                  (v) =>
-                      p.posix.isWithin(op.path, v.key) && isSyncExcluded(v.key),
-                )
-                .map((v) => MapEntry(v.key, v.value.etag)),
-          );
-          if (excludedBaseline == null && actualExcluded.isNotEmpty) {
-            entry.status = 'Delete pending: excluded cloud descendants lack a known intent baseline; separate confirmation is required.';
-            continue;
-          }
-          if (excludedBaseline != null &&
-              (excludedBaseline.length != actualExcluded.length ||
-                  excludedBaseline.entries.any(
-                    (v) => actualExcluded[v.key] != v.value,
-                  ))) {
-            conflict(
-              entry,
-              'Folder deletion meets new or changed excluded cloud descendants; all cloud versions retained.',
-            );
-            continue;
-          }
           if (!cloud.safeFolderDeletion) {
             entry.status = 'folder delete awaiting server proof';
             continue;
           }
-          final descendants = manifest.entries.values.where(
-            (e) => e.path == op.path || p.posix.isWithin(op.path, e.path),
-          );
-          final versions = <String, String>{...?excludedBaseline};
-          var safe = true;
-          for (final child in descendants) {
-            final actual = remote[child.path];
-            if (child.conflict != null ||
-                (local[child.path]?.hash != null &&
-                    local[child.path]!.hash != child.baselineHash) ||
-                (actual != null && actual.etag != child.etag)) {
-              safe = false;
-            }
-            if (child.etag != null) versions[child.path] = child.etag!;
-          }
-          if (rawRemote.keys.any(
-            (path) =>
-                p.posix.isWithin(op.path, path) &&
-                !manifest.entries.containsKey(path) &&
-                !(excludedBaseline?.containsKey(path) ?? false),
-          )) {
-            safe = false;
-          }
-          if (!safe) {
-            conflict(
-              entry,
-              'Folder contains changed or unsynchronized descendants.',
-            );
-            continue;
-          }
+          final versions = <String, String>{
+            for (final item in rawRemote.values)
+              if (withinOrAt(op.path, item.path)) item.path: item.etag,
+          };
           op.data['dispatchState'] = 'started';
           manifest.save();
           await cloud.deleteFolder(op.path, versions: versions);
+          _deletedFolders.add(op.path);
           for (final path
               in remote.keys
                   .where(
@@ -5652,8 +5842,34 @@ class SyncEngine {
       }
       if (entry.kind == ItemKind.unsupported ||
           entry.conflict != null ||
-          operation(path, 'delete') != null) {
+          operation(path, 'delete') != null ||
+          rawLocal[path]?.kind == ItemKind.unsupported) {
         _dirty.remove(path);
+        continue;
+      }
+      // Beneath a folder deleted this pass, here or in the cloud: the item
+      // goes too, whatever changed in it (spec #62).
+      if (_underDeletedFolder(path)) {
+        try {
+          if (entry.kind == ItemKind.directory) {
+            entry
+              ..etag = null
+              ..expectedPresent = false
+              ..status = 'deleted remotely';
+            deletedDirectories.add(entry);
+          } else if (here != null) {
+            removeLocalFile(entry, status: 'deleted remotely');
+          } else {
+            entry
+              ..etag = null
+              ..expectedPresent = false
+              ..status = 'deleted remotely';
+          }
+        } on Exception catch (error) {
+          entry.status = 'pending: $error';
+          _dirty.add(path);
+        }
+        manifest.save();
         continue;
       }
       // An ancestor delete/edit conflict must block child re-uploads too.
@@ -5666,38 +5882,44 @@ class SyncEngine {
       ({String signature, int size})? uploadFailure;
       try {
         if (current != null && current.kind != entry.kind) {
-          conflict(entry, 'Local/cloud item types differ.');
+          // Local and cloud item types differ (spec #62): the cloud item
+          // keeps the name and comes here next pass; the local item becomes
+          // a conflict copy beside it, an ordinary new item.
+          if (here != null) setAsideAsConflict(path, here, remote: remote);
+          final upload = operation(path, 'upload');
+          if (upload != null) {
+            finish(upload);
+            if (upload.staged != null) cleanup.discard([upload.staged!]);
+          }
+          entry
+            ..kind = current.kind
+            ..etag = null
+            ..baselineHash = null
+            ..localHash = null
+            ..localIdentity = null
+            ..expectedPresent = false
+            ..awaitingFolderUpload = false
+            ..status = 'queued';
           continue;
         }
         if (entry.kind == ItemKind.directory) {
           if (entry.awaitingFolderUpload && current != null) {
-            conflict(
-              entry,
-              'Cloud already contains this folder name. Existing local and cloud content retained; review both locations.',
-            );
+            // Made here while the cloud got a folder of the same name: they
+            // are one folder (spec #62), whose contents sync as usual.
+            entry
+              ..awaitingFolderUpload = false
+              ..etag = current.etag
+              ..localIdentity = here == null ? null : _recordedIdentity(here)
+              ..expectedPresent = here != null
+              ..status = here != null ? 'current local' : 'cloud-only';
             continue;
           }
           if (current == null &&
               (entry.etag != null || entry.status.startsWith('deleted'))) {
-            final unsafeChild = manifest.entries.values.any(
-              (child) =>
-                  p.posix.isWithin(path, child.path) &&
-                  (child.conflict != null ||
-                      child.kind == ItemKind.unsupported ||
-                      (local.containsKey(child.path) &&
-                          (child.kind == ItemKind.file
-                              ? local[child.path]!.hash != child.baselineHash
-                              : child.etag == null &&
-                                    !child.status.startsWith('deleted')))),
-            );
-            if (unsafeChild) {
-              conflict(
-                entry,
-                'Remote folder deletion meets unsynchronized descendants. Local bytes retained.',
-              );
-            } else {
-              deletedDirectories.add(entry);
-            }
+            // Deleted in the cloud, or here: the deletion wins over anything
+            // changed or unsynchronized beneath it (spec #62).
+            _deletedFolders.add(path);
+            deletedDirectories.add(entry);
             continue;
           }
           if (here == null &&
@@ -5716,7 +5938,10 @@ class SyncEngine {
               entry.etag == null &&
               !entry.status.startsWith('deleted')) {
             if (viewOnly(path)) {
-              conflict(entry, viewOnlyConflict);
+              // Never created in a View only share: the new folder is
+              // discarded with what is in it (spec #62).
+              _deletedFolders.add(path);
+              deletedDirectories.add(entry);
               continue;
             }
             // A name no rule resolves (spec #49): never created.
@@ -5742,10 +5967,10 @@ class SyncEngine {
             // Last guard (review D-H1): a share is never adopted over a
             // folder with no synchronized history.
             if (here != null && entry.etag == null && _listedAsShare(current)) {
-              conflict(
-                entry,
-                'A folder shared with you has the name of a folder here that was never synchronized. Rename this folder to receive the share.',
-              );
+              // Moved aside to a numbered name before the share is placed
+              // (_setAsideUnsyncedAtMounts); retried every pass.
+              entry.status = shareNamePendingStatus;
+              _dirty.add(path);
               continue;
             }
             // A folder of a deleted top folder comes back even when it is
@@ -5763,24 +5988,12 @@ class SyncEngine {
           continue;
         }
         if (current == null && entry.etag != null) {
-          if (here != null && here.hash != entry.baselineHash) {
-            conflict(
-              entry,
-              'Remote deletion meets unsynchronized local edits.',
-            );
+          // Another device's deletion, or a descendant of a folder this
+          // client deleted: gone here too, unsynchronized edits included
+          // (spec #62: a deletion beats edits).
+          if (here != null) {
+            removeLocalFile(entry, status: 'deleted remotely');
           } else {
-            // Another device's deletion, or a descendant of a folder this
-            // client deleted: the deleted version is the last one observed,
-            // unless the deletion was found already complete (unknown).
-            if (here != null) {
-              preserve(
-                entry,
-                facts: deletionFacts(
-                  entry,
-                  _unknownDeletion(path) ? null : entry.etag,
-                ),
-              );
-            }
             entry.etag = null;
             entry.expectedPresent = false;
             entry.status = 'deleted remotely';
@@ -5807,25 +6020,71 @@ class SyncEngine {
         if (dirty && changed) {
           final copy = await remoteCopy(current, 'conflict');
           final hash = await fileHash(copy, 'conflict');
+          final pendingUpload = operation(path, 'upload');
           if (hash == here.hash) {
             entry.etag = current.etag;
             entry.baselineHash = hash;
             entry.recordRemoteVersion(current.etag, hash);
             entry.expectedPresent = true;
             entry.status = 'current local';
-            final pendingUpload = operation(path, 'upload');
             if (pendingUpload != null) finish(pendingUpload);
           } else {
-            entry.remoteCopy = tree.durablePath(copy);
-            conflict(
-              entry,
-              'Both versions changed. Complete copies are retained.',
-            );
+            // Edited on both sides (spec #62, decision #211): the cloud
+            // version keeps the name, and this device's version goes beside
+            // it as an ordinary new file that the next pass uploads (Keep
+            // both, done automatically). An edit to a View only file is
+            // discarded instead.
+            if (pendingUpload != null) {
+              finish(pendingUpload);
+              if (pendingUpload.staged != null) {
+                cleanup.discard([pendingUpload.staged!]);
+              }
+            }
+            if (viewOnly(path)) {
+              replaceOwned(entry, copy);
+            } else {
+              setAsideAsConflict(path, here, remote: remote);
+              // Nothing here until the cloud's version is installed: never
+              // read as a local deletion if the install fails.
+              entry
+                ..expectedPresent = false
+                ..refreshRemote = true;
+              manifest.save();
+              installOwned(path, copy);
+            }
+            entry.etag = current.etag;
+            entry.baselineHash = hash;
+            entry.recordRemoteVersion(current.etag, hash);
+            entry.localHash = hash;
+            entry.expectedPresent = true;
+            entry.refreshRemote = false;
+            entry.status = 'current local';
           }
         } else if (dirty) {
-          // View only: kept here as an in-place conflict, never uploaded.
+          // An edit to a View only file, or a new file in a View only
+          // share, is discarded (spec #62): the cloud version comes back.
           if (viewOnly(path)) {
-            conflict(entry, viewOnlyConflict);
+            final pendingUpload = operation(path, 'upload');
+            if (pendingUpload != null) {
+              finish(pendingUpload);
+              if (pendingUpload.staged != null) {
+                cleanup.discard([pendingUpload.staged!]);
+              }
+            }
+            if (current != null) {
+              final copy = await remoteCopy(current, 'download');
+              final hash = await fileHash(copy, 'download');
+              replaceOwned(entry, copy);
+              entry
+                ..etag = current.etag
+                ..baselineHash = hash
+                ..localHash = hash
+                ..expectedPresent = true
+                ..status = viewOnlyRestored;
+              entry.recordRemoteVersion(current.etag, hash);
+            } else {
+              removeLocalFile(entry, status: 'removed locally');
+            }
             continue;
           }
           final signature = _localSignature(here);
@@ -5917,15 +6176,21 @@ class SyncEngine {
             waitingForNetwork.remove(path);
             final copy = await remoteCopy(current, 'download');
             final hash = await fileHash(copy, 'download');
-            if (here != null) {
-              if (checkLocal(path) != entry.baselineHash) {
-                entry.remoteCopy = tree.durablePath(copy);
-                conflict(entry, 'Local content changed before replacement.');
-                continue;
-              }
-              preserve(entry);
+            if (here != null && checkLocal(path) != entry.baselineHash) {
+              // Changed just now: an edit on both sides (spec #62). This
+              // device's version goes beside the cloud's.
+              setAsideAsConflict(path, here, remote: remote);
+              entry
+                ..expectedPresent = false
+                ..refreshRemote = true;
+              manifest.save();
+              installOwned(path, copy);
+            } else if (here != null) {
+              // An unchanged file: replaced, with no copy kept (spec #62).
+              replaceOwned(entry, copy);
+            } else {
+              installOwned(path, copy);
             }
-            installOwned(path, copy);
             entry.etag = current.etag;
             entry.baselineHash = hash;
             entry.recordRemoteVersion(current.etag, hash);
@@ -6035,17 +6300,23 @@ class SyncEngine {
         manifest.save();
         continue;
       }
+      final status = directory.status == 'deleted'
+          ? 'deleted'
+          : directory.etag == null && !directory.status.startsWith('deleted')
+          ? 'removed locally'
+          : 'deleted remotely';
       try {
+        // Children first (spec #62): whatever is still here beneath it goes,
+        // unsynchronized items included; files through private staging.
+        _removeLocalSubtree(directory.path, local);
         if (rawLocal.keys.any(
           (v) => p.posix.isWithin(directory.path, v) && isSyncExcluded(v),
         )) {
-          directory.etag = null;
-          directory.expectedPresent = false;
-          directory.status = 'deleted remotely; excluded local files retained';
-          manifest.save();
-          continue;
-        }
-        if (local.containsKey(directory.path)) {
+          // Excluded files (`.DS_Store`, `Thumbs.db`) are left alone and no
+          // longer shown; the folder holding them is never uploaded again
+          // until something that syncs appears in it.
+          ignored.add(directory.path, folder: true);
+        } else if (local.containsKey(directory.path)) {
           tree.removeEmptyDirectory(
             directory.path,
             local[directory.path]!.identity!,
@@ -6053,12 +6324,15 @@ class SyncEngine {
         }
         directory.etag = null;
         directory.expectedPresent = false;
-        directory.status = 'deleted remotely';
+        directory.status = status;
       } catch (error) {
-        conflict(
-          directory,
-          'Deleted folder still contains local or changed items; retained: $error',
-        );
+        // Something appeared meanwhile, or is held open: the next pass
+        // converges. The row keeps what it needs to try again (its version,
+        // or its deletion), and is never cleared while the folder is here.
+        if (!directory.status.startsWith('deleted')) {
+          directory.status = deletingHereStatus;
+        }
+        _dirty.add(directory.path);
       }
       manifest.save();
     }
@@ -6296,17 +6570,6 @@ class SyncEngine {
     }
   }
 
-  /// A deletion copy made by an earlier version is recognised only when it is
-  /// the entry's last preservation, made from the same baseline that the
-  /// terminal deletion recorded. Anything else stays an ordinary recovery copy.
-  bool _legacyDeletionCopy(Entry entry, Operation retained) =>
-      retained.data['deletion'] == null &&
-      retained.expectedEtag != null &&
-      retained.hash != null &&
-      retained.hash == entry.baselineHash &&
-      entry.preservedCopies.isNotEmpty &&
-      entry.preservedCopies.last == retained.staged;
-
   /// Returns true when a busy or uncertain staging release remains.
   bool releaseRedundantStaging() {
     var pending = false;
@@ -6318,62 +6581,8 @@ class SyncEngine {
 
     releases.recoverInterrupted();
     reclaimUnchangedWorkingCopies();
-    // Rule 2: a copy preserved when our deletion was acknowledged is released
-    // only when its bytes equal the hash recorded for the deleted version.
-    for (final retained
-        in manifest.operations.values
-            .where((o) => o.kind == 'retained')
-            .toList()) {
-      final entry = manifest.entries[retained.path];
-      if (entry == null ||
-          entry.kind != ItemKind.file ||
-          !const {'deleted', 'deleted remotely'}.contains(entry.status) ||
-          entry.etag != null ||
-          entry.conflict != null ||
-          retained.staged == null ||
-          releases.busy(entry.path) ||
-          !manifest.operations.containsKey(retained.id)) {
-        continue;
-      }
-      if (_legacyDeletionCopy(entry, retained)) {
-        retained.data['deletion'] = true;
-        retained.data['deletedVersion'] = retained.expectedEtag;
-        retained.data['deletedVersionHash'] = releases.hashForVersion(
-          entry,
-          retained.expectedEtag!,
-        );
-        // Persist the version evidence before any upload record is released.
-        manifest.save();
-      }
-      if (retained.data['deletion'] != true) continue;
-      // A server without a trash (an older gateway, or not yet known) gives
-      // no way back: the copy is kept in the device trash instead (spec #44).
-      if (!deviceTrash.serverTrash) continue;
-      final expected = retained.data['deletedVersionHash'] as String?;
-      if (expected == null) continue;
-      adoptInterruptedPreserve(retained.staged!);
-      final record = artifacts.record(File(retained.staged!));
-      if (record == null || record.data['role'] != 'preserved') continue;
-      final aliases = artifacts.records
-          .where(
-            (o) =>
-                o.id != record.id &&
-                StagingRelease.entryPath(o) == entry.path &&
-                o.data['role'] == 'download' &&
-                o.data['identity'] != null &&
-                o.data['identity'] == record.data['identity'] &&
-                !manifest.operations.values.any(
-                  (other) =>
-                      other.kind != 'artifact' && other.staged == o.staged,
-                ),
-          )
-          .toList();
-      try {
-        outcome(releases.release(record, expected, aliases: aliases));
-      } on FileSystemException {
-        pending = true;
-      }
-    }
+    // A deletion's copies go with its row (spec #62, [clearTerminalRows]):
+    // no release proof is needed for them any more.
     // Rule 1: an upload snapshot whose version the server acknowledged.
     final trash = deviceTrash.held;
     for (final record in artifacts.records.toList()) {
@@ -6407,13 +6616,12 @@ class SyncEngine {
         pending = true;
       }
     }
-    // The device trash (spec #44): a copy the restored file now holds goes,
-    // the copies of completed deletions move into the trash (also the rows
-    // earlier versions left, T7), and copies past `trash_days` are purged.
-    // Never a reason to report a pending release.
+    // The device trash (spec #44): no copy enters it any more (spec #62);
+    // the entries earlier versions made stay until they expire. A copy the
+    // restored file now holds goes, and copies past `trash_days` are
+    // purged. Never a reason to report a pending release.
     try {
       deviceTrash.releaseRestored();
-      if (!debugDeletionRecoveryRows) deviceTrash.collect();
       deviceTrash.purge();
     } on FileSystemException {
       // Retried at the next pass; nothing is removed unless verified.
@@ -6458,16 +6666,6 @@ class SyncEngine {
     }
   }
 
-  /// Captured when the copy is preserved, before any upload record that
-  /// holds the evidence can be released. A null version means unknown.
-  Map<String, Object?> deletionFacts(Entry entry, String? version) => {
-    'deletion': true,
-    'deletedVersion': version,
-    'deletedVersionHash': version == null
-        ? null
-        : releases.hashForVersion(entry, version),
-  };
-
   static const _unknownDeletionKey = 'unknownDeletedFoldersV1';
   List<String> _unknownDeletedFolders() {
     try {
@@ -6484,10 +6682,6 @@ class SyncEngine {
     final folders = {..._unknownDeletedFolders(), folder}.toList()..sort();
     manifest.setSetting(_unknownDeletionKey, jsonEncode(folders));
   }
-
-  bool _unknownDeletion(String path) => _unknownDeletedFolders().any(
-    (folder) => folder == path || p.posix.isWithin(folder, path),
-  );
 
   void acknowledgeDelete(
     Entry entry,
@@ -6510,19 +6704,10 @@ class SyncEngine {
       _dirty.add(entry.path);
       return;
     }
+    // The file leaves the root through private staging, where this row's
+    // cleanup deletes it with every other private copy (spec #62).
     if (entry.kind == ItemKind.file && local.containsKey(entry.path)) {
-      preserve(
-        entry,
-        facts: {
-          ...deletionFacts(entry, versionKnown ? op.expectedEtag : null),
-          // Edited here after the version the server deleted (spec #44).
-          if (op.data['localChanged'] == true ||
-              (local[entry.path]?.hash != null &&
-                  entry.baselineHash != null &&
-                  local[entry.path]!.hash != entry.baselineHash))
-            'localChanged': true,
-        },
-      );
+      preserve(entry);
       local.remove(entry.path);
     }
     entry.expectedPresent = false;
@@ -6584,11 +6769,15 @@ class SyncEngine {
     manifest.save();
   }
 
+  /// The hash of the file at [path] now, read through a private check copy
+  /// that goes at once (spec #62: only its hash is needed).
   String checkLocal(String path) {
     final file = artifacts.reserve(path, 'check');
-    final hash = tree.snapshotFile(path, file, purpose: 'replace-check');
-    artifacts.complete(file, hash: hash, etag: manifest.entries[path]?.etag);
-    return hash;
+    try {
+      return tree.snapshotFile(path, file, purpose: 'replace-check');
+    } finally {
+      cleanup.discard([tree.durablePath(file)]);
+    }
   }
 
   void confirmArtifacts(
@@ -6939,10 +7128,6 @@ class SyncEngine {
   ) {
     requireStorageReady();
     tree.native.checkRoot(tree.fd, tree.root.path);
-    // Local only, so also while paused (spec #25).
-    if (action == 'recover' || action == 'dismiss') {
-      return recovery.apply(action, targets);
-    }
     if (!{'local', 'cloud', 'delete'}.contains(action) || targets.isEmpty) {
       throw const FileSystemException(
         'Choose selected items and a bulk action.',
@@ -6989,11 +7174,6 @@ class SyncEngine {
         }
         if (isTopFolder(path) && action == 'delete') {
           throw const FileSystemException(topFolderDeleteRefusal);
-        }
-        if (action == 'delete' && entry.etag == null) {
-          throw const FileSystemException(
-            'No synchronized version; upload first.',
-          );
         }
         checked.add(entry);
       } catch (error) {
@@ -7065,6 +7245,11 @@ class SyncEngine {
       if (action == 'delete') ...{
         'paths': [for (final entry in roots) entry.path],
         'at': wallClock().millisecondsSinceEpoch,
+        // Undo needs the server Trash (spec #62): an item never uploaded,
+        // or a gateway without /trash/, is deleted with no Undo.
+        'undoable':
+            roots.every((entry) => entry.etag != null) &&
+            manifest.setting(DeviceTrash.serverSetting) != 'no',
       },
     };
   }
@@ -7168,11 +7353,7 @@ class SyncEngine {
     if (isTopFolder(path)) {
       throw const FileSystemException(topFolderDeleteRefusal);
     }
-    if (entry.etag == null) {
-      throw const CloudFailure(
-        'This item has no synchronized version. Retain it until it is uploaded.',
-      );
-    }
+    // An item never uploaded is simply removed here (spec #62).
     _noteLocalEdits(entry, intent(path, 'delete', etag: entry.etag));
     entry.status = 'delete queued';
     manifest.save();
@@ -7287,7 +7468,7 @@ class SyncEngine {
     final queued = operation(path, 'delete');
     if (queued != null) finish(queued);
     final entry = manifest.entries[path];
-    if (entry != null && deletionStatuses.contains(entry.status)) {
+    if (entry != null && isTerminalStatus(entry.status)) {
       entry.refreshRemote = true;
       manifest.save();
     }
@@ -7965,86 +8146,43 @@ class SyncEngine {
             op.hash != null,
       );
 
-  Future<bool> canRecoverLocalVariants(String path) async {
+  /// Dismiss (spec #62): the row of [path] goes with its pending work and
+  /// private copies, and the path is left alone until its content changes
+  /// (here or in the cloud). For a conflict or error no rule resolves.
+  void dismissRow(String path) {
+    validateRelative(path);
     final entry = manifest.entries[path];
-    if (entry == null ||
-        entry.conflict == null ||
-        entry.kind != ItemKind.file) {
-      return false;
+    if (entry == null) return;
+    if (isTopFolder(path)) {
+      throw const FileSystemException(topFolderDeleteRefusal);
     }
-    if (hasRecordedLocalVariant(entry)) return true;
-    for (final op in stagedLocalVariantCandidates(path)) {
-      try {
-        final file = artifacts.resolve(op.staged!);
-        if (file.existsSync() &&
-            await fileHash(file, 'conflict-presentation') != op.hash) {
-          return true;
-        }
-      } on FileSystemException {
-        /* Keep the conflict and recovery bytes intact. */
+    // As the last pass saw them: a later change ends the dismissal.
+    final there = _seenRemote[path];
+    ignored.add(
+      path,
+      local: _seenLocal[path],
+      remote: there?.split('|').take(2).join('|'),
+    );
+    for (final op in manifest.operationsAt(path).toList()) {
+      if (const {'upload', 'working', 'finish-editing', 'evict'}.contains(
+        op.kind,
+      )) {
+        manifest.operations.remove(op.id);
       }
     }
-    return false;
+    entry.conflict = null;
+    entry.status = 'removed locally';
+    manifest.save();
+    cleanup.clearTerminal(removedPaths: _forgetRows);
+    message = 'Dismissed.';
   }
 
-  Future<void> keepBoth(String path) async {
-    requireStorageReady();
-    final entry = manifest.entries[path]!;
-    final variants = <File>[];
-    String? rootHash;
-    if (entry.expectedPresent) {
-      final copy = artifacts.reserve(path, 'conflict-local');
-      rootHash = tree.snapshotFile(path, copy, purpose: 'conflict');
-      artifacts.complete(copy, hash: rootHash);
-      if (rootHash != entry.baselineHash) variants.add(copy);
-    }
-    final acknowledged = <Operation, String>{};
-    for (final op
-        in manifest.operations.values
-            .where(
-              (o) =>
-                  o.path == path &&
-                  (o.kind == 'working' || o.kind == 'retained'),
-            )
-            .toList()) {
-      if (op.staged == null ||
-          op.hash == null ||
-          !artifacts.resolve(op.staged!).existsSync()) {
-        continue;
-      }
-      final source = artifacts.resolve(op.staged!);
-      final hash = await fileHash(source, 'conflict');
-      if (hash == op.hash) continue;
-      final copy = artifacts.reserve(path, 'conflict-edited-copy');
-      await source.copy(copy.path);
-      if (await fileHash(copy, 'conflict') != hash ||
-          await fileHash(source, 'conflict') != hash) {
-        throw const CloudFailure(
-          'Edited copy is still changing. Retry when its save finishes.',
-        );
-      }
-      artifacts.complete(copy, hash: hash);
-      variants.add(copy);
-      acknowledged[op] = hash;
-    }
-    if (variants.isEmpty) {
-      throw const CloudFailure(
-        'No new local variant is available. Inspect the preserved copies before resolving this conflict.',
-      );
-    }
-    for (final copy in variants) {
-      final newPath = '$path.conflict-${uniqueId().substring(0, 8)}';
-      installOwned(newPath, copy);
-    }
-    for (final variant in acknowledged.entries) {
-      variant.key.hash = variant.value;
-    }
-    entry.baselineHash = rootHash;
-    entry.conflict = null;
-    entry.refreshRemote = true;
-    entry.status = 'queued';
-    manifest.save();
-    markDirty(path);
+  /// Retry (spec #62) of one row: held uploads may go at once and the path
+  /// is read again by the next pass.
+  void retryRow(String path) {
+    validateRelative(path);
+    uploads.forget(path);
+    markDirty(path, descendants: true);
   }
 
   void close() {
