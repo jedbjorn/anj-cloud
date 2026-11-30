@@ -205,18 +205,11 @@ void main() {
         ),
       );
       expect(find.text('Finish pending: file busy'), findsOneWidget);
-      await tester.ensureVisible(
+      // An unsupported item has no row (spec #62).
+      expect(
         find.byKey(const ValueKey('entry-icon:unsupported-link')),
+        findsNothing,
       );
-      await tester.pumpAndSettle();
-      await tester.tap(
-        find.byKey(const ValueKey('entry-icon:unsupported-link')),
-      );
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.tap(
-        find.byKey(const ValueKey('entry-icon:unsupported-link')),
-      );
-      await tester.pumpAndSettle();
       expect(controller.commands, isEmpty);
 
       // Optional review evidence uses synthetic data and never a live profile.
@@ -239,7 +232,8 @@ void main() {
   }
 
   for (final width in [1280.0, 360.0]) {
-    testWidgets('completed deletions show Recovery copy or disappear at width $width', (
+    testWidgets('completed deletions disappear, whatever they held, at width '
+        '$width (spec #62)', (
       tester,
     ) async {
       tester.view.physicalSize = Size(width, 900);
@@ -280,15 +274,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('Reconciled.'), findsWidgets);
-      expect(find.byKey(const ValueKey('card:kept.txt')), findsOneWidget);
-      expect(find.text('Recovery copy'), findsOneWidget);
+      expect(find.byKey(const ValueKey('card:kept.txt')), findsNothing);
+      expect(find.text('Recovery copy'), findsNothing);
       expect(find.text('Queued'), findsNothing);
-      expect(
-        find.textContaining(
-          'Local staging files: recovery 1, download 1 (40 bytes)',
-        ),
-        findsOneWidget,
-      );
       expect(find.byKey(const ValueKey('card:released.txt')), findsNothing);
       expect(find.byKey(const ValueKey('card:gone-remote.txt')), findsNothing);
       await tester.pumpWidget(const SizedBox());

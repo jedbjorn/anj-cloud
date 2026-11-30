@@ -175,91 +175,13 @@ void main() {
         );
         await tester.tap(find.byTooltip('File actions'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Details and preserved copies'));
+        await tester.tap(find.text('Details'));
         await tester.pumpAndSettle();
         expect(find.textContaining('$working (12 bytes)'), findsOneWidget);
         expect(File(working).readAsStringSync(), 'edited bytes');
       } finally {
         await tester.pumpWidget(const SizedBox());
         controller.dispose();
-        engine.close();
-        fixture.deleteSync(recursive: true);
-      }
-    },
-  );
-  testWidgets(
-    'deleted-file late edit can be recovered through its actual menu action',
-    (tester) async {
-      // The Keep both path of a conflicted deleted row; such copies now go
-      // to the device trash (spec #44, device_trash_test.dart).
-      SyncEngine.debugDeletionRecoveryRows = true;
-      addTearDown(() => SyncEngine.debugDeletionRecoveryRows = false);
-      late Directory fixture;
-      late RootTree tree;
-      late Manifest manifest;
-      late SyncEngine engine;
-      late RandomAccessFile held;
-      late FakeCloud cloud;
-      late _RecoveryController controller;
-      await tester.runAsync(() async {
-        fixture = Directory.systemTemp.createTempSync('anj-ui-recovery-');
-        final parent = Directory('${fixture.path}/files')..createSync();
-        tree = RootTree.setup(parent.path, 'ui-recovery', NativeRootFs());
-        manifest = Manifest(Directory('${fixture.path}/profile'));
-        cloud = FakeCloud();
-        engine = SyncEngine(manifest, tree, cloud);
-        final file = File('${tree.root.path}/Documents/note.txt')
-          ..writeAsStringSync('original');
-        await engine.tick();
-        held = file.openSync(mode: FileMode.append);
-        engine.requestDelete('Documents/note.txt');
-        await engine.tick();
-        held.writeStringSync(' late retained edit');
-        held.flushSync();
-        await engine.tick();
-        final entry = manifest.entries['Documents/note.txt']!;
-        expect(entry.expectedPresent, isFalse);
-        expect(entry.conflict, isNotNull);
-        controller = _RecoveryController(
-          Directory('${fixture.path}/ui-profile'),
-          engine,
-        );
-        controller.root = tree.root.path;
-        controller.entries = [
-          entry.toJson()
-            ..['effectiveRetention'] = 'local'
-            ..['canRecoverLocalVariants'] = await engine
-                .canRecoverLocalVariants(entry.path),
-        ];
-      });
-      try {
-        await tester.pumpWidget(CloudApp(controller: controller));
-        await tester.tap(find.byTooltip('Expand Documents'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byTooltip('File actions'));
-        await tester.pumpAndSettle();
-        expect(find.text('Recover local edits as new files'), findsOneWidget);
-        await tester.tap(find.text('Recover local edits as new files'));
-        await tester.pumpAndSettle();
-        await tester.runAsync(() async {
-          await controller.recovery?.call();
-        });
-        expect(controller.requestedAction, 'keepBoth');
-        expect(
-          File('${tree.root.path}/Documents/note.txt').existsSync(),
-          isFalse,
-        );
-        final recovered = Directory('${tree.root.path}/Documents')
-            .listSync()
-            .whereType<File>()
-            .where((f) => f.path.contains('.conflict-'))
-            .single;
-        expect(recovered.readAsStringSync(), contains('late retained edit'));
-        expect(cloud.files.containsKey('Documents/note.txt'), isFalse);
-      } finally {
-        await tester.pumpWidget(const SizedBox());
-        controller.dispose();
-        held.closeSync();
         engine.close();
         fixture.deleteSync(recursive: true);
       }
@@ -377,7 +299,7 @@ void main() {
       Future<void> askToRemove() async {
         await tester.tap(find.byTooltip('File actions'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Details and preserved copies'));
+        await tester.tap(find.text('Details'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('Remove opened copy'));
         await tester.pumpAndSettle();
@@ -588,26 +510,6 @@ void main() {
       controller.dispose();
     },
   );
-}
-
-class _RecoveryController extends ClientController {
-  _RecoveryController(super.profile, this.engine)
-    : super(secrets: MemorySecrets());
-  final SyncEngine engine;
-  Future<void> Function()? recovery;
-  String? requestedAction;
-  @override
-  void command(
-    String action,
-    String path, {
-    String? value,
-    List<Map<String, dynamic>>? sessions,
-  }) {
-    requestedAction = action;
-    if (action == 'keepBoth') {
-      recovery = () => engine.keepBoth(path);
-    }
-  }
 }
 
 class _FinishController extends ClientController {

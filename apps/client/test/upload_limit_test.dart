@@ -115,18 +115,19 @@ void main() {
   const tooLarge =
       'Too large for the server (limit 64 MB). It stays on this device.';
 
-  test('a 413 needs attention, stays amber, and is never retried', () async {
+  test('a 413 is This device only, not amber, and is never retried '
+      '(spec #62)', () async {
     write(big, 4096);
     cloud.errors[big] = const UploadTooLarge(limit: 64 * 1024 * 1024);
     await engine.tick();
     expect(cloud.attemptsBy[big], 1);
     expect(entry(big).status, tooLarge);
     final row = await projected(big);
-    expect(needsAttention(row), isTrue);
-    // SC-033: the badge agrees with the amber bar; nothing is queued.
-    expect(fileBadge(row), 'Needs attention');
+    expect(needsAttention(row), isFalse);
+    // Neither amber nor queued: information, with Delete and Details.
+    expect(fileBadge(row), 'This device only (over 64 MB)');
     expect(libraryStatus(row), tooLarge);
-    expect(overall(), SyncStatus.attention);
+    expect(overall(), isNot(SyncStatus.attention));
     // Neither time nor further passes bring it back, and it never shows as
     // syncing (no blue flash, #27).
     for (final step in [1, 60, 3600, 86400]) {
@@ -151,9 +152,9 @@ void main() {
       'Too large for the server (limit 1 KB). It stays on this device.',
     );
     expect(store.operations.values.where((o) => o.kind == 'upload'), isEmpty);
-    expect(needsAttention(await projected(big)), isTrue);
-    expect(fileBadge(await projected(big)), 'Needs attention');
-    expect(overall(), SyncStatus.attention);
+    expect(needsAttention(await projected(big)), isFalse);
+    expect(fileBadge(await projected(big)), 'This device only (over 1 KB)');
+    expect(overall(), isNot(SyncStatus.attention));
   });
 
   test('a file that shrinks under the limit syncs again', () async {
@@ -358,7 +359,8 @@ void main() {
           entry(big).status,
           'May be too large for the server (limit 1 KB). It stays on this device.',
         );
-        expect(needsAttention(await projected(big)), isTrue);
+        // This device only (spec #62), never amber.
+        expect(needsAttention(await projected(big)), isFalse);
         expect(cloud.attemptsBy[small], 4, reason: '0, 15, 45, 105 s');
         expect(entry(small).status, startsWith('pending: '));
         now += const Duration(hours: 1);
@@ -381,26 +383,22 @@ void main() {
   });
 
   group('a file removed before it ever synchronized', () {
-    Future<void> expectInDeviceTrash(String bytes) async {
-      expect(entry(big).status, 'removed locally');
-      expect(store.operations.values.where((o) => o.kind == 'upload'), isEmpty);
-      // Spec #44: the only copy of these bytes is in the device trash, not
-      // a Recovery row.
+    /// Spec #62: simply removed. No row, no upload, no device-Trash or
+    /// Recovery copy, nothing left in staging.
+    Future<void> expectGone(String bytes) async {
+      expect(store.entries.containsKey(big), isFalse);
       expect(
         store.operations.values.where(
-          (o) => o.kind == 'retained' && o.path == big,
+          (o) => o.path == big || o.data['entryPath'] == big,
         ),
         isEmpty,
       );
-      final kept = store.operations.values
-          .where((o) => o.kind == 'trash' && o.path == big)
-          .toList();
-      expect(kept, hasLength(1));
-      expect(File(kept.single.staged!).readAsStringSync(), bytes);
-      final row = await projected(big);
-      expect(isTerminalDeletion(row), isTrue);
-      expect(hasQueuedWork(row), isFalse);
-      expect(visibleInLibrary(row), isFalse);
+      expect(
+        tree.staging.listSync().where(
+          (f) => File(f.path).readAsStringSync() == bytes,
+        ),
+        isEmpty,
+      );
       expect(overall(), SyncStatus.upToDate, reason: 'not Syncing');
       expect(engine.uploads.length, 0);
       // Settled: no retries, nothing shown as syncing, no re-read of the copy.
@@ -411,7 +409,7 @@ void main() {
         expect(await tickWatchingActivity(), isEmpty);
       }
       expect(cloud.attemptsBy[big], attempts);
-      expect(entry(big).status, 'removed locally');
+      expect(store.entries.containsKey(big), isFalse);
       expect(tree.native.meter.filesBy['retained-check'] ?? 0, checks);
       expect(cloud.files.containsKey(big), isFalse);
     }
@@ -423,7 +421,7 @@ void main() {
       expect(entry(big).status, startsWith('pending: '));
       local(big).deleteSync();
       await engine.tick();
-      await expectInDeviceTrash('local only bytes');
+      await expectGone('local only bytes');
     });
 
     test('deleted after a 413 needs-attention state', () async {
@@ -433,7 +431,7 @@ void main() {
       expect(entry(big).status, startsWith('Too large'));
       local(big).deleteSync();
       await engine.tick();
-      await expectInDeviceTrash('refused bytes');
+      await expectGone('refused bytes');
     });
 
     test('deleted while its upload is in flight, which then fails', () async {
@@ -447,7 +445,7 @@ void main() {
       cloud.gates[big]!.complete();
       await pass;
       await engine.tick();
-      await expectInDeviceTrash('in flight');
+      await expectGone('in flight');
     });
 
     test(
@@ -474,14 +472,8 @@ void main() {
       await engine.tick();
       local(big).deleteSync();
       await engine.tick();
-      expect(entry(big).status, 'removed locally');
-      expect(
-        store.operations.values.where(
-          (o) => o.path == big && o.kind != 'artifact',
-        ),
-        isEmpty,
-      );
-      expect(visibleInLibrary(await projected(big)), isFalse);
+      expect(store.entries.containsKey(big), isFalse);
+      expect(store.operations.values.where((o) => o.path == big), isEmpty);
       expect(overall(), SyncStatus.upToDate);
     });
 
@@ -514,7 +506,7 @@ void main() {
         engine = SyncEngine(store, tree, cloud);
         engine.uploads = UploadBackoff(clock: () => now, random: _Jitter(0));
         await engine.tick();
-        await expectInDeviceTrash('probe bytes');
+        await expectGone('probe bytes');
       },
     );
   });

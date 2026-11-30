@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:anj_cloud/core/state/manifest.dart';
 import 'package:anj_cloud/core/state/model.dart';
 import 'package:anj_cloud/core/local/root_tree.dart';
@@ -100,12 +101,11 @@ void main() {
     );
     await engine.tick();
     expect(Directory('${tree.root.path}/Documents/Gone').existsSync(), isFalse);
-    expect(store.entries['Documents/Gone']!.etag, isNull);
-    final child = store.entries['Documents/Gone/Nested/child.txt']!;
-    // Spec #12 rule 2: the preserved copy equals the hash this client
-    // recorded for the deleted version, so it is released, not retained.
-    expect(child.status, 'deleted remotely');
-    expect(child.preservedCopies, isEmpty);
+    // Deleted means gone (spec #62): no row, no copy.
+    expect(
+      store.entries.keys.where((k) => k.startsWith('Documents/Gone')),
+      isEmpty,
+    );
     expect(
       tree.staging.listSync().where(
         (f) => f.path.split('/').last.startsWith('preserved-'),
@@ -119,7 +119,8 @@ void main() {
       isFalse,
     );
   });
-  test('remote deleted folder with a new local descendant preserves tree and never uploads it', () async {
+  test('remote deleted folder with a new local descendant: the deletion wins, '
+      'nothing is uploaded (spec #62)', () async {
     tree.ensureDirectory('Documents/Gone');
     await engine.tick();
     await engine.tick();
@@ -128,9 +129,11 @@ void main() {
     local('Documents/Gone/new.txt').writeAsStringSync('unuploaded');
     await engine.tick();
     await engine.tick();
-    expect(local('Documents/Gone/new.txt').readAsStringSync(), 'unuploaded');
-    expect(store.entries['Documents/Gone']!.conflict, isNotNull);
+    expect(local('Documents/Gone/new.txt').existsSync(), isFalse);
+    expect(Directory('${tree.root.path}/Documents/Gone').existsSync(), isFalse);
+    expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
     expect(cloud.files.containsKey('Documents/Gone/new.txt'), isFalse);
+    expect(cloud.directories.contains('Documents/Gone'), isFalse);
   });
   test('empty directory removal refuses changed identity, unknown contents and symlink parents', () async {
     tree.ensureDirectory('Documents/Nonempty');
@@ -176,23 +179,18 @@ void main() {
     expect(store.entries['Library/open.txt']!.status, contains('pinned'));
     expect(File(path).readAsStringSync(), 'edited bytes');
   });
-  test('delete/edit conflict retains changed remote bytes', () async {
+  test('a local delete beats a remote edit (spec #62)', () async {
     await baseline();
     local('Documents/note.txt').deleteSync();
     cloud.put('Documents/note.txt', 'remote edit');
     await engine.tick();
-    expect(cloud.deletes, 0);
-    expect(
-      store.entries['Documents/note.txt']!.conflict,
-      contains('Delete/edit'),
-    );
-    expect(
-      String.fromCharCodes(cloud.files['Documents/note.txt']!),
-      'remote edit',
-    );
+    expect(cloud.deletes, 1);
+    expect(cloud.files.containsKey('Documents/note.txt'), isFalse);
+    expect(store.entries.containsKey('Documents/note.txt'), isFalse);
   });
   test(
-    'remote deletion never automatically reuploads dirty local content',
+    'a remote deletion beats unsynchronized local edits and never reuploads '
+    'them (spec #62)',
     () async {
       await baseline();
       local('Documents/note.txt').writeAsStringSync('local edit');
@@ -200,21 +198,28 @@ void main() {
       await engine.tick();
       await engine.tick();
       expect(cloud.files.containsKey('Documents/note.txt'), isFalse);
-      expect(local('Documents/note.txt').readAsStringSync(), 'local edit');
-      expect(store.entries['Documents/note.txt']!.conflict, isNotNull);
+      expect(local('Documents/note.txt').existsSync(), isFalse);
+      expect(store.entries.containsKey('Documents/note.txt'), isFalse);
     },
   );
   test(
-    'simultaneous edits preserve local and complete remote conflict copy',
+    'simultaneous edits keep both as files: the cloud\'s at the name, this '
+    'device\'s beside it (spec #62)',
     () async {
       await baseline();
       local('Documents/note.txt').writeAsStringSync('local edit');
       cloud.put('Documents/note.txt', 'remote edit');
       await engine.tick();
+      await engine.tick();
       final e = store.entries['Documents/note.txt']!;
-      expect(e.conflict, isNotNull);
-      expect(local(e.path).readAsStringSync(), 'local edit');
-      expect(File(e.remoteCopy!).readAsStringSync(), 'remote edit');
+      expect(e.conflict, isNull);
+      expect(e.remoteCopy, isNull);
+      expect(local(e.path).readAsStringSync(), 'remote edit');
+      final aside = store.entries.keys.singleWhere(
+        (k) => k.startsWith('Documents/note (conflict '),
+      );
+      expect(local(aside).readAsStringSync(), 'local edit');
+      expect(String.fromCharCodes(cloud.files[aside]!), 'local edit');
     },
   );
   test('missing root pauses without creating mass-deletion intents', () async {
@@ -226,13 +231,14 @@ void main() {
     expect(cloud.deletes, 0);
   });
   test(
-    'symlinks are listed unsupported without reading their targets',
+    'symlinks are ignored without a row and without reading their targets '
+    '(spec #62)',
     () async {
       final outside = File('${fixture.path}/outside')
         ..writeAsStringSync('outside private bytes');
       Link('${tree.root.path}/escape').createSync(outside.path);
       await engine.tick();
-      expect(store.entries['escape']!.kind, ItemKind.unsupported);
+      expect(store.entries.containsKey('escape'), isFalse);
       expect(cloud.files.containsKey('escape'), isFalse);
       expect(outside.readAsStringSync(), 'outside private bytes');
     },
@@ -347,11 +353,13 @@ void main() {
     tree.native.quarantine(tree.fd, e.path, preserved.path);
     await engine.tick();
     expect(cloud.deletes, 0);
-    expect(preserved.readAsStringSync(), 'original');
-    expect(e.preservedCopies, contains(preserved.path));
     expect(local(e.path).readAsStringSync(), 'original');
+    // The replayed copy is no Recovery copy (spec #62): it goes.
+    expect(e.preservedCopies, isEmpty);
+    expect(preserved.existsSync(), isFalse);
   });
-  test('late writes through an open descriptor remain preserved and become conflicts', () async {
+  test('late writes through an open descriptor after a replacement are not '
+      'kept (spec #62: no copy, no conflict)', () async {
     await baseline();
     final held = local('Documents/note.txt').openSync(mode: FileMode.append);
     try {
@@ -361,47 +369,25 @@ void main() {
       held.flushSync();
       await engine.tick();
       final entry = store.entries['Documents/note.txt']!;
-      expect(entry.conflict, contains('preserved local version changed'));
-      expect(
-        entry.preservedCopies
-            .map((path) => File(path).readAsStringSync())
-            .any((text) => text.contains('late local edit')),
-        isTrue,
-      );
+      expect(entry.conflict, isNull);
+      expect(entry.preservedCopies, isEmpty);
       expect(local(entry.path).readAsStringSync(), 'remote replacement');
-    } finally {
-      held.closeSync();
-    }
-  });
-  test('Keep both forks late preserved edits rather than duplicating the clean remote version', () async {
-    await baseline();
-    final held = local('Documents/note.txt').openSync(mode: FileMode.append);
-    try {
-      cloud.put('Documents/note.txt', 'remote replacement');
-      await engine.tick();
-      held.writeStringSync(' late edit');
-      held.flushSync();
-      await engine.tick();
-      await engine.keepBoth('Documents/note.txt');
-      await engine.tick();
       expect(
         String.fromCharCodes(cloud.files['Documents/note.txt']!),
         'remote replacement',
       );
       expect(
-        cloud.files.entries.any(
-          (e) =>
-              e.key.contains('.conflict-') &&
-              String.fromCharCodes(e.value).contains('late edit'),
+        tree.staging.listSync().where(
+          (f) => p.basename(f.path).startsWith('preserved-'),
         ),
-        isTrue,
+        isEmpty,
       );
-      expect(store.entries['Documents/note.txt']!.conflict, isNull);
     } finally {
       held.closeSync();
     }
   });
-  test('explicit Delete everywhere preserves then removes the local source and never resurrects it; a late write is kept in the device trash', () async {
+  test('explicit Delete everywhere removes the local source and never '
+      'resurrects it; a late write leaves nothing behind (spec #62)', () async {
     await baseline();
     final held = local('Documents/note.txt').openSync(mode: FileMode.append);
     try {
@@ -413,18 +399,12 @@ void main() {
       held.flushSync();
       await engine.tick();
       expect(cloud.files.containsKey('Documents/note.txt'), isFalse);
-      // The changed copy is a deletion copy the server does not hold: it is
-      // in the device trash (spec #44), not a Recovery row.
-      final entry = store.entries['Documents/note.txt']!;
-      expect(entry.conflict, isNull);
-      expect(entry.preservedCopies, isEmpty);
-      final trash = store.operations.values
-          .where((op) => op.kind == 'trash' && op.path == 'Documents/note.txt')
-          .toList();
-      expect(trash, hasLength(1));
+      expect(store.entries.containsKey('Documents/note.txt'), isFalse);
       expect(
-        File(trash.single.staged!).readAsStringSync(),
-        contains('late editor write'),
+        store.operations.values.where(
+          (op) => op.kind == 'trash' || op.path == 'Documents/note.txt',
+        ),
+        isEmpty,
       );
     } finally {
       held.closeSync();
@@ -479,34 +459,26 @@ void main() {
       nested.close();
     }
   });
-  test('interrupted upload conflict keeps a durable remote copy across worker restart', () async {
+  test('an interrupted upload meeting another cloud version resolves by '
+      'itself (spec #62), with no private path in the manifest', () async {
     cloud.loseNextUploadAcknowledgement = true;
     local('Documents/note.txt').writeAsStringSync('local accepted bytes');
     await engine.tick();
     cloud.put('Documents/note.txt', 'different remote bytes');
     await engine.tick();
-    final copy = store.entries['Documents/note.txt']!.remoteCopy!;
-    expect(copy, startsWith(tree.staging.path));
-    expect(copy.contains('/proc/self/fd/'), isFalse);
+    await engine.tick();
     for (final table in ['entries', 'operations']) {
       for (final row in store.db.select('SELECT body FROM $table')) {
         expect((row['body'] as String).contains('/proc/self/fd/'), isFalse);
       }
     }
-    engine.close();
-    store = Manifest(Directory('${fixture.path}/profile-a'));
-    tree = RootTree(
-      Directory('${fixture.path}/a/anj-cloud'),
-      Directory('${fixture.path}/a/.anj-cloud-a'),
-      NativeRootFs(),
+    final row = store.entries['Documents/note.txt']!;
+    expect(row.conflict, isNull);
+    expect(row.remoteCopy, isNull);
+    expect(local(row.path).readAsStringSync(), 'different remote bytes');
+    final aside = store.entries.keys.singleWhere(
+      (k) => k.startsWith('Documents/note (conflict '),
     );
-    engine = SyncEngine(store, tree, cloud);
-    final recovered = store.entries['Documents/note.txt']!;
-    expect(recovered.conflict, isNotNull);
-    expect(
-      File(recovered.remoteCopy!).readAsStringSync(),
-      'different remote bytes',
-    );
-    expect(local(recovered.path).readAsStringSync(), 'local accepted bytes');
+    expect(local(aside).readAsStringSync(), 'local accepted bytes');
   });
 }

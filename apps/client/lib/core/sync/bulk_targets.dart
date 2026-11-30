@@ -1,6 +1,5 @@
-/// Retained recovery/scaffold rows remain visible but are no longer targets
-/// of Delete or storage choices. A recovery row of this kind is selectable
-/// for Dismiss only (spec #25, `recovery_actions.dart` [dismissOnly]).
+/// A row of a completed deletion is never a target of Delete or a storage
+/// choice (spec #62: such a row is gone with its pass and never shown).
 bool deletedSelectionStatus(String? status) =>
     status != null &&
     (status.startsWith('deleted') || status == 'removed locally');

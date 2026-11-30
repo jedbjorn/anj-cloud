@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 import 'package:anj_cloud/core/state/manifest.dart';
 import 'package:anj_cloud/core/state/model.dart';
 import 'package:anj_cloud/core/local/root_tree.dart';
@@ -226,7 +227,8 @@ void main() {
     expect(engine.workingCopies(path), isEmpty);
   });
 
-  test('multiple divergent editor versions remain recoverable', () async {
+  test('multiple divergent editor versions: both reach the cloud, one as a '
+      'conflict copy (spec #62)', () async {
     // One unchanged copy per version is handed out (decision #184): the
     // second editor session starts once the first copy is already changed.
     final first = File(await engine.openFile(path))
@@ -235,11 +237,20 @@ void main() {
     expect(second.path, isNot(first.path));
     second.writeAsStringSync('second edit');
     engine.editing.request(path, preview());
-    await engine.tick();
-    expect(store.entries[path]!.conflict, isNotNull);
-    expect(first.readAsStringSync(), 'first edit');
-    expect(second.readAsStringSync(), 'second edit');
-    expect(engine.workingCopies(path), hasLength(2));
+    for (var i = 0; i < 3; i++) {
+      await engine.tick();
+    }
+    expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
+    final versions = {
+      for (final entry in cloud.files.entries)
+        if (entry.key.startsWith(p.posix.withoutExtension(path)))
+          String.fromCharCodes(entry.value),
+    };
+    expect(versions, containsAll(['first edit', 'second edit']));
+    expect(
+      cloud.files.keys.where((k) => k.contains(' (conflict ')),
+      hasLength(1),
+    );
     expect(cloud.deletes, 0);
   });
 
@@ -406,7 +417,8 @@ void main() {
     },
   );
 
-  test('old pinned profile retains differing legacy preserved version with location and size', () async {
+  test('a legacy preserved version of a live row goes once its editor work '
+      'ends (spec #62: no Recovery copies)', () async {
     engine.setRetention('Library', Retention.local);
     await engine.tick();
     engine.preserve(store.entries[path]!);
@@ -418,14 +430,9 @@ void main() {
     await engine.tick();
     await finish();
     expect(work.existsSync(), false);
-    expect(File(preserved).readAsStringSync(), 'initial bytes');
-    final summary = engine.localArtifacts(path);
-    expect(summary['count'], greaterThanOrEqualTo(1));
-    expect(summary['bytes'], greaterThanOrEqualTo('initial bytes'.length));
-    expect(
-      (summary['files'] as List).map((v) => v['path']),
-      contains(preserved),
-    );
+    await engine.tick();
+    expect(File(preserved).existsSync(), isFalse);
+    expect(store.entries[path]!.preservedCopies, isEmpty);
     expect(String.fromCharCodes(cloud.files[path]!), 'new user edit');
   });
 
@@ -559,12 +566,13 @@ void main() {
         (o) => o.data['role'] == 'working-upload' && o.data['accepted'] != true,
       );
       expect(uncertain.data['baseEtag'], isNotNull);
+      expect(uncertain.data['accepted'], isNot(true));
       engine.editing.request(path, preview());
       await engine.tick();
-      expect(store.entries[path]!.conflict, isNotNull);
-      expect(engine.workingCopies(path), hasLength(1));
-      expect(work.readAsStringSync(), 'uncertain edit');
-      expect(File(uncertain.staged!).readAsStringSync(), 'uncertain edit');
+      await engine.tick();
+      // Never a conflict (spec #62): the edit is in the cloud, and nothing
+      // claimed the lost acknowledgement as accepted.
+      expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
       expect(uncertain.data['accepted'], isNot(true));
       expect(String.fromCharCodes(cloud.files[path]!), 'uncertain edit');
     },

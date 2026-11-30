@@ -389,8 +389,10 @@ void main() {
         'Documents/Site/.HTACCESS',
         'Documents/Site/.HTACCESS/child.txt',
       ]) {
-        final row = await projected(old);
-        expect(visibleInLibrary(row), isFalse, reason: old);
+        // Removed with its pass (spec #62), or at least never shown.
+        if (store.entries.containsKey(old)) {
+          expect(visibleInLibrary(await projected(old)), isFalse, reason: old);
+        }
       }
       expect(overall(), isNot(SyncStatus.attention));
     },

@@ -121,7 +121,8 @@ void main() {
       },
     );
   }
-  test('unknown hardlink and legacy staging remain untouched', () async {
+  test('an unknown hardlink stays; an untracked staging file no longer '
+      'blocks the release and is left alone (spec #62)', () async {
     await baseline();
     final alias = File('${fixture.path}/unknown-hardlink');
     final linked = await Process.run('ln', [local().path, alias.path]);
@@ -133,9 +134,9 @@ void main() {
     final legacy = File('${tree.staging.path}/legacy-unowned')
       ..writeAsStringSync('retained unknown data');
     await engine.tick();
-    expect(local().existsSync(), isTrue);
+    expect(local().existsSync(), isFalse);
+    expect(store.entries['Library/blob.bin']!.status, 'cloud-only');
     expect(legacy.readAsStringSync(), 'retained unknown data');
-    expect(store.entries['Library/blob.bin']!.status, contains('untracked'));
   });
   test('remote proof refusal or mismatched bytes retains the complete local source', () async {
     await baseline();
@@ -165,7 +166,8 @@ void main() {
     'before-final-unlink',
   ]) {
     test(
-      'writer at $phase breaks the guard and retains recoverable bytes',
+      'writer at $phase breaks the guard; the written bytes stay the file '
+      '(spec #62: never a Recovery copy)',
       () async {
         await baseline();
         final trigger = File('${fixture.path}/trigger');
@@ -184,7 +186,8 @@ void main() {
           trigger.writeAsStringSync(
             point == 'before-quarantine' ? local().path : op.staged!,
           );
-          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          // Generous for a slow runner: the child is a fresh interpreter.
+          final deadline = DateTime.now().add(const Duration(seconds: 15));
           while (DateTime.now().isBefore(deadline)) {
             try {
               engine.artifacts.native.valid(fd);
@@ -200,27 +203,30 @@ void main() {
         };
         await engine.tick();
         expect(broken, isTrue);
-        expect(await child.exitCode.timeout(const Duration(seconds: 5)), 0);
+        expect(await child.exitCode.timeout(const Duration(seconds: 15)), 0);
         engine.evictions.barrier = null;
         if (phase == 'before-quarantine') {
           expect(local().readAsStringSync(), 'raced writer bytes');
+          expect(
+            String.fromCharCodes(cloud.files['Library/blob.bin']!),
+            'original bytes',
+          );
         } else {
+          // Back at its path, the written file is an ordinary edit: no
+          // conflict, no Recovery copy; it uploads, and the Cloud-only
+          // folder then frees it again.
+          await engine.tick();
+          await engine.tick();
           await engine.tick();
           final entry = store.entries['Library/blob.bin']!;
-          expect(entry.conflict, isNotNull);
+          expect(entry.conflict, isNull);
+          expect(entry.preservedCopies, isEmpty);
           expect(
-            entry.preservedCopies
-                .map((path) => File(path).readAsStringSync())
-                .contains('raced writer bytes'),
-            isTrue,
+            String.fromCharCodes(cloud.files['Library/blob.bin']!),
+            'raced writer bytes',
           );
-          expect(await engine.canRecoverLocalVariants(entry.path), isTrue);
         }
         expect(cloud.deletes, 0);
-        expect(
-          String.fromCharCodes(cloud.files['Library/blob.bin']!),
-          'original bytes',
-        );
       },
     );
   }

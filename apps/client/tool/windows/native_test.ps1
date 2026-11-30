@@ -11,11 +11,14 @@ param(
   [string]$Evidence = 'C:\anj\evidence\w2',
   [switch]$Dart,
   [string[]]$DartTests = @('test/windows_root_fs_test.dart', 'test/native_portability_test.dart', 'test/identity_lookup_native_test.dart', 'test/windows_skeleton_test.dart', 'test/windows_session_native_test.dart', 'test/windows_desktop_session_test.dart', 'test/windows_watch_seat_test.dart', 'test/windows_stat_audit_test.dart'),
-  [int]$Timeout = 600
+  [int]$Timeout = 600,
+  # Where the elevated fixture goes; a seat whose owner limits writes to
+  # C:\anj passes a path there.
+  [string]$Fixture = (Join-Path $env:LOCALAPPDATA 'Temp\anj-w2')
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force $Out, $Evidence | Out-Null
-$fixture = Join-Path $env:LOCALAPPDATA 'Temp\anj-w2'
+$fixture = $Fixture
 $taskPath = '\anj\'
 
 function Invoke-Limited([string]$Name, [string]$Command, [int]$Seconds) {

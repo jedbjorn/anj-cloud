@@ -103,11 +103,7 @@ class FileAdder {
   static bool _deletedRow(Entry entry) =>
       entry.etag == null &&
       !entry.expectedPresent &&
-      const {
-        'deleted',
-        'deleted remotely',
-        'removed locally',
-      }.contains(entry.status);
+      isTerminalStatus(entry.status);
 
   /// Names beside [parent], locally and in the cloud. A name deleted
   /// everywhere is free.

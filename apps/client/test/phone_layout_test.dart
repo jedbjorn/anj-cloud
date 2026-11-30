@@ -184,9 +184,11 @@ void main() {
         await _check(tester, '$at-03-conflict');
         await tester.tap(find.byTooltip('File actions').first);
         await tester.pumpAndSettle();
-        expect(find.text('Keep both versions'), findsOneWidget);
+        // A conflict no rule resolves (spec #62): Retry is not offered,
+        // Dismiss clears it.
+        expect(find.text('Dismiss'), findsOneWidget);
         await _check(tester, '$at-04-row-menu');
-        final details = find.text('Details and preserved copies');
+        final details = find.text('Details');
         await tester.ensureVisible(details);
         await tester.pumpAndSettle();
         await tester.tap(details);

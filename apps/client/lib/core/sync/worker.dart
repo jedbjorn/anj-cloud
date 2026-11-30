@@ -199,6 +199,9 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
     activity: activity,
     names: names,
   );
+  if (initial['deviceLabel'] case final String label when label.isNotEmpty) {
+    engine.deviceName = label;
+  }
   // Local changes arrive as inotify events; without them (or on a network
   // or FUSE root) every pass stat-scans the root, with a status note.
   await engine.startWatching();
@@ -1621,7 +1624,7 @@ class WorkerLoop {
             'retention',
             'delete',
             'finishEditing',
-            'keepBoth',
+            'dismissRow',
             'open',
             'createFolder',
             'renameLocal',
@@ -1631,7 +1634,6 @@ class WorkerLoop {
         // wait for the next pass (retention, delete, finish) are recorded.
         if (_paused &&
             const {
-              'keepBoth',
               'createFolder',
               'renameLocal',
             }.contains(action)) {
@@ -1888,8 +1890,13 @@ class WorkerLoop {
               (copy as Map)['id'] as String,
             );
           }
-        case 'keepBoth':
-          await engine.keepBoth(command['path'] as String);
+        case 'dismissRow':
+          engine.dismissRow(command['path'] as String);
+        case 'retryRow':
+          engine.retryRow(command['path'] as String);
+          engine.uploads.retryAll();
+          schedule.reconnect();
+          _passWanted = true;
         case 'openDirectory':
           final path = tree.directoryLocation(command['path'] as String);
           send({

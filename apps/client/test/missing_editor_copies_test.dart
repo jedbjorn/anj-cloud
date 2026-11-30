@@ -28,17 +28,23 @@ import 'package:path/path.dart' as p;
 import 'fakes.dart';
 import 'test_platform.dart';
 
-const _path = 'Music/example.mp3';
+/// The file under test; one test moves it into a subfolder (restored after).
+var _path = 'Music/example.mp3';
+
+/// The cloud double the fixtures use; one test swaps in [_FolderIdCloud].
+FakeCloud Function() _newCloud = FakeCloud.new;
 const _original = 'anonymous synchronized original';
 const _edit = 'unsynced editor changes';
 
 String _digest(File file) => sha256.convert(file.readAsBytesSync()).toString();
 
 Future<FakeCloud> _cloud() async {
-  final cloud = FakeCloud();
+  final cloud = _newCloud();
   for (final top in phoneFolderNames.keys) {
     await cloud.mkdir(top);
   }
+  final parent = p.posix.dirname(_path);
+  if (!phoneFolderNames.containsKey(parent)) await cloud.mkdir(parent);
   cloud.put(_path, _original);
   return cloud;
 }
@@ -92,6 +98,66 @@ class _Access implements PhoneFolderAccess {
   Future<void> openSettings() async {}
   @override
   Future<void> scan(List<String> paths) async {}
+}
+
+/// A cloud whose folders below the top level carry file IDs that follow a
+/// move, as Nextcloud's do.
+class _FolderIdCloud extends FakeCloud {
+  final folderIds = <String, int>{};
+
+  @override
+  Future<void> mkdir(String path) async {
+    await super.mkdir(path);
+    if (path.contains('/')) {
+      folderIds.putIfAbsent(path, () => 900 + folderIds.length);
+    }
+  }
+
+  @override
+  Future<void> move(String from, String to, {required String etag}) async {
+    await super.move(from, to, etag: etag);
+    if (folderIds.remove(from) case final id?) folderIds[to] = id;
+  }
+
+  @override
+  Future<List<RemoteItem>> snapshot() async => [
+    for (final item in await super.snapshot())
+      if (item.kind == ItemKind.directory && folderIds[item.path] != null)
+        RemoteItem(
+          item.path,
+          item.kind,
+          item.etag,
+          fileId: folderIds[item.path],
+        )
+      else
+        item,
+  ];
+}
+
+/// The Android boundary with an editor copy that cannot be read for now (a
+/// save in progress, a sharing violation).
+class _BusyCopyFs extends AndroidPhoneRootFs {
+  _BusyCopyFs(super.layout, [super.library]);
+  String? blocked;
+  int rejected = 0;
+
+  @override
+  String copyAndHash(
+    int fd,
+    String relative,
+    File? target, {
+    String purpose = 'content',
+  }) {
+    if (relative == blocked && purpose == 'working') {
+      rejected++;
+      throw const FileSystemException(
+        'fixture sharing violation',
+        '',
+        OSError('locked', 32),
+      );
+    }
+    return super.copyAndHash(fd, relative, target, purpose: purpose);
+  }
 }
 
 class _Fixture {
@@ -307,12 +373,12 @@ Future<void> _confirmDismiss(WidgetTester tester) async {
 Future<void> _openDetails(WidgetTester tester) async {
   await tester.tap(
     find.descendant(
-      of: find.byKey(const ValueKey('row:$_path')),
+      of: find.byKey(ValueKey('row:$_path')),
       matching: find.byTooltip('File actions'),
     ),
   );
   await tester.pumpAndSettle();
-  await tester.tap(find.text('Details and preserved copies'));
+  await tester.tap(find.text('Details'));
   await tester.pumpAndSettle();
 }
 
@@ -552,8 +618,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(hasEditing(fixture.row), isFalse);
     expect(fixture.row['localArtifacts'], containsPair('uncertain', true));
-    expect(_attention(tester, _path), isTrue);
-    expect(_attention(tester, 'Music'), isTrue);
+    // Uncertain staging is no reason for attention (spec #62): it is deleted.
+    expect(_attention(tester, _path), isFalse);
+    expect(_attention(tester, 'Music'), isFalse);
     expect(
       workingCopyDetails(fixture.row),
       contains('Cleanup could not be confirmed'),
@@ -757,12 +824,8 @@ void main() {
             if (finishEdit) {
               final entry = store.entries[destination]!;
               expect(phone.editing.requests, isEmpty);
-              expect(
-                entry.preservedCopies.map(
-                  (path) => phone.artifacts.resolve(path).readAsStringSync(),
-                ),
-                contains(_original),
-              );
+              // No Recovery copy of the replaced original (spec #62).
+              expect(entry.preservedCopies, isEmpty);
             } else {
               expect(rowBadge(moved), RowBadge.local);
             }
@@ -785,7 +848,9 @@ void main() {
             );
           }
           for (final (id, owner, staged) in fixture.absent) {
-            if (finishEdit && id == fixture.absent.first.$1) {
+            if ((finishEdit && id == fixture.absent.first.$1) || !move) {
+              // Deleted means gone (spec #62): a deleted file's editor
+              // sessions and their records go with its row.
               expect(store.operations[id], isNull);
               expect(store.operations[owner], isNull);
               continue;
@@ -871,7 +936,9 @@ void main() {
               replaceAfterListing ? ['$_path -> $destination'] : isEmpty,
             );
             final source = store.entries[_path]!;
-            expect(source.fileId, originalId);
+            // The cloud's file at the old name is another file now: the row
+            // may already describe it (spec #62: never a conflict).
+            expect(source.fileId, anyOf(originalId, replacementId));
             expect(
               source.workingCopy,
               store.operations[fixture.absent.last.$1]!.staged,
@@ -891,7 +958,7 @@ void main() {
               expect(cloud.files[destination], isNull);
             } else {
               expect(phone.operation(_path, 'move'), isNull);
-              expect(source.conflict, isNotNull);
+              expect(source.conflict, isNull);
               expect(cloud.files[destination], utf8.encode(_original));
               expect(store.entries[destination]!.workingCopy, isNull);
               expect(
@@ -912,7 +979,7 @@ void main() {
 
   for (final activeEdit in [true, false]) {
     test(
-      'cloud move leaves ${activeEdit ? 'an active edit' : 'conflicting ownership'} with the source records',
+      'cloud move with ${activeEdit ? 'an active edit' : 'conflicting ownership'} on unmovable records: a rename is no deletion, the edit survives beside the new name (spec #62 fix round 1)',
       () async {
         await fixture.seed(
           legacy: true,
@@ -952,13 +1019,31 @@ void main() {
           await cloud.move(_path, destination, etag: cloud.versions[_path]!);
           await phone.tick();
           await phone.tick();
-          final row = await projectEntry(phone, store.entries[destination]!);
-          expect(row['workingCopies'], isEmpty);
-          expect(store.operations[id]!.path, _path);
-          expect(store.operations[owner]!.path, _path);
-          if (activeEdit) expect(staged.readAsStringSync(), _edit);
-          expect(cloud.files.keys, [destination]);
+          await phone.tick();
+          // Records that cannot follow the move leave the old row behind;
+          // the cloud file lives on under its new name, so this is no
+          // deletion (decision #211). The edit only this device holds is
+          // saved beside the new name as an ordinary conflict copy that
+          // syncs; an unedited session simply ends with the old row.
+          expect(store.entries.containsKey(_path), isFalse);
+          expect(store.entries[destination]!.conflict, isNull);
           expect(cloud.files[destination], utf8.encode(_original));
+          final asides = [
+            for (final key in cloud.files.keys)
+              if (key.startsWith('Music/other-name (conflict ')) key,
+          ];
+          if (activeEdit) {
+            expect(asides, hasLength(1));
+            expect(cloud.files[asides.single], utf8.encode(_edit));
+            expect(
+              File('${fixture.access.base}/${asides.single}')
+                  .readAsStringSync(),
+              _edit,
+            );
+          } else {
+            expect(asides, isEmpty);
+            expect(cloud.files.keys, [destination]);
+          }
         } finally {
           phone.close();
           routing.setPaused(true);
@@ -966,6 +1051,112 @@ void main() {
       },
     );
   }
+
+  test('cloud move while the edited copy cannot be read: the copy and its '
+      'session are kept and the pass retries; the edit then survives beside '
+      'the new name (spec #62 fix round 2)', () async {
+    await fixture.seed(legacy: true, fromCloud: true, parkFirstCopy: true);
+    fixture.markLegacyReleaseIntents();
+    final store = Manifest(fixture.profile);
+    final routing = _BusyCopyFs(fixture.access.layout, testNativeLibrary);
+    final cloud = await _cloud();
+    final phone = SyncEngine(
+      store,
+      RootTree(
+        Directory(store.setting('root')!),
+        Directory(store.setting('staging')!),
+        routing,
+      ),
+      cloud,
+    );
+    const destination = 'Music/other-name.mp3';
+    final (id, _, staged) = fixture.absent.first;
+    try {
+      fixture.parkedCopy.renameSync(staged.path);
+      staged.writeAsStringSync(_edit, flush: true);
+      routing.blocked = p.basename(staged.path);
+      await cloud.move(_path, destination, etag: cloud.versions[_path]!);
+      await phone.tick();
+      await phone.tick();
+      expect(routing.rejected, greaterThan(0));
+      // Nothing is removed on a read error: the edited copy, its session.
+      expect(staged.readAsStringSync(), _edit);
+      expect(store.operations[id], isNotNull);
+      expect(cloud.files.keys, [destination]);
+      routing.blocked = null;
+      for (var i = 0; i < 3; i++) {
+        await phone.tick();
+      }
+      expect(store.entries.containsKey(_path), isFalse);
+      expect(cloud.files[destination], utf8.encode(_original));
+      final asides = [
+        for (final key in cloud.files.keys)
+          if (key.startsWith('Music/other-name (conflict ')) key,
+      ];
+      expect(asides, hasLength(1));
+      expect(cloud.files[asides.single], utf8.encode(_edit));
+    } finally {
+      phone.close();
+      routing.setPaused(true);
+    }
+  });
+
+  test('cloud rename of the enclosing folder with an active edit on '
+      'unmovable records: a rename for everything in it, the edit survives '
+      'beside the new path (spec #62 fix round 2)', () async {
+    _path = 'Music/Album/example.mp3';
+    _newCloud = _FolderIdCloud.new;
+    addTearDown(() {
+      _path = 'Music/example.mp3';
+      _newCloud = FakeCloud.new;
+    });
+    await fixture.seed(legacy: true, fromCloud: true, parkFirstCopy: true);
+    fixture.markLegacyReleaseIntents();
+    final store = Manifest(fixture.profile);
+    final routing = AndroidPhoneRootFs(
+      fixture.access.layout,
+      testNativeLibrary,
+    );
+    final cloud = await _cloud();
+    expect(store.entries['Music/Album']!.fileId, isNotNull);
+    final phone = SyncEngine(
+      store,
+      RootTree(
+        Directory(store.setting('root')!),
+        Directory(store.setting('staging')!),
+        routing,
+      ),
+      cloud,
+    );
+    final (_, _, staged) = fixture.absent.first;
+    try {
+      fixture.parkedCopy.renameSync(staged.path);
+      staged.writeAsStringSync(_edit, flush: true);
+      await cloud.move(
+        'Music/Album',
+        'Music/Renamed',
+        etag: cloud.versions['Music/Album']!,
+      );
+      for (var i = 0; i < 4; i++) {
+        await phone.tick();
+      }
+      expect(store.entries.containsKey(_path), isFalse);
+      expect(cloud.files['Music/Renamed/example.mp3'], utf8.encode(_original));
+      final asides = [
+        for (final key in cloud.files.keys)
+          if (key.startsWith('Music/Renamed/example (conflict ')) key,
+      ];
+      expect(asides, hasLength(1), reason: cloud.files.keys.join(', '));
+      expect(cloud.files[asides.single], utf8.encode(_edit));
+      expect(
+        File('${fixture.access.base}/${asides.single}').readAsStringSync(),
+        _edit,
+      );
+    } finally {
+      phone.close();
+      routing.setPaused(true);
+    }
+  });
 
   test(
     'diagnostic reports independent relationships without side effects',
@@ -1216,10 +1407,6 @@ void main() {
         );
         manifest.save();
         final withRecovery = diagnostic();
-        expect(
-          engine.recovery.describe(_path),
-          containsPair('recoverable', true),
-        );
         expect(withRecovery['entryRecovery'], {
           'presentCount': 1,
           'recoverOffered': true,
@@ -1394,7 +1581,8 @@ void main() {
       download.deleteSync();
       final missingRow = await projectEntry(engine, entry);
       expect(missingRow['localArtifacts'], containsPair('uncertain', true));
-      expect(hasProblem(missingRow), isTrue);
+      // Never amber (spec #62): uncertain staging is cleared, not shown.
+      expect(hasProblem(missingRow), isFalse);
       final withoutDownload = diagnostic();
       expect(withoutDownload['entryWarnings'], contains(stagingWarning));
       expect(withoutDownload['sessionSlots'], withDownload['sessionSlots']);
@@ -1410,10 +1598,6 @@ void main() {
 
       entry.conflict = conflictReason;
       expect(entry.localHash, entry.baselineHash);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        false,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Keep both versions',
         'offered': false,
@@ -1425,10 +1609,6 @@ void main() {
 
       fixture.original.writeAsStringSync(_edit);
       entry.localHash = _digest(fixture.original);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        true,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Keep both versions',
         'offered': true,
@@ -1442,10 +1622,6 @@ void main() {
         'offered': false,
       });
       editor.writeAsStringSync(_edit);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        true,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Recover local edits as new files',
         'offered': true,
@@ -1540,7 +1716,7 @@ void main() {
     expect(_attention(tester, _path), isFalse);
     expect(
       find.descendant(
-        of: find.byKey(const ValueKey('badge:$_path')),
+        of: find.byKey(ValueKey('badge:$_path')),
         matching: find.text('Local'),
       ),
       findsOneWidget,
@@ -1606,7 +1782,7 @@ void main() {
       find.textContaining('2 missing editor copy warnings for $_path'),
       findsOneWidget,
     );
-    expect(find.textContaining('Details and preserved copies'), findsOneWidget);
+    expect(find.textContaining('Details'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(editorWarningClaims(fixture.row), claims);

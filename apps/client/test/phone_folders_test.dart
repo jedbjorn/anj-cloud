@@ -15,6 +15,7 @@ import 'package:anj_cloud/core/sync/cloud_names.dart';
 import 'package:anj_cloud/core/sync/first_sync.dart';
 import 'package:anj_cloud/core/sync/name_rule.dart';
 import 'package:anj_cloud/core/sync/phone_folder_move.dart';
+import 'package:anj_cloud/core/sync/sync_cleanup.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/core/sync/sync_path_policy.dart';
 import 'package:anj_cloud/core/sync/worker.dart';
@@ -23,6 +24,21 @@ import 'package:anj_cloud/platform/native/native_root_fs.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
+
+/// A profile store that can be armed to stop the app right after the owed
+/// shared sweep is cleared (spec #62 fix round 2); unarmed it is a Manifest.
+class _StopAfterSweepManifest extends Manifest {
+  _StopAfterSweepManifest(super.directory);
+  bool armed = false;
+
+  @override
+  void deleteSetting(String key, {bool cache = false}) {
+    super.deleteSetting(key, cache: cache);
+    if (armed && key == 'cleanupSharedSweepOwedV1') {
+      throw StateError('fixture: stopped after the owed sweep was cleared');
+    }
+  }
+}
 
 void main() {
   setUpAll(() => SyncEngine.debugTopDeleteSettleAll = Duration.zero);
@@ -60,7 +76,7 @@ void main() {
       Directory('$base/$name').createSync(recursive: true);
     }
     cloud = FakeCloud();
-    store = Manifest(Directory('${fixture.path}/profile'))
+    store = _StopAfterSweepManifest(Directory('${fixture.path}/profile'))
       ..setSetting('retention', 'local');
   });
   tearDown(() {
@@ -122,6 +138,71 @@ void main() {
       await engine.tick();
     }
   }
+
+  test('spec #62 fix round 1: with shared storage unreachable, cleanup of '
+      'phone- staging names stays owed and runs once it is back', () async {
+    const terminal = 'Music/old.mp3';
+    const terminalName = 'phone-download-12345678901234567890123456789012';
+    const orphanName = 'phone-download-22345678901234567890123456789012';
+    final terminalFile = File('$staging/$terminalName');
+    final orphanFile = File('$staging/$orphanName');
+    write(terminalFile, 'deleted staging bytes');
+    write(orphanFile, 'orphan staging bytes');
+    write(phone('Music/keep.mp3'), 'live file');
+    store.entries[terminal] = Entry(terminal, ItemKind.file)
+      ..status = 'deleted remotely';
+    store.operations['old-download'] = Operation(
+      'old-download',
+      'artifact',
+      terminal,
+      staged: '${fixture.path}/.anj-cloud-phone/$terminalName',
+      phase: 'complete',
+    )..data = {'name': terminalName, 'role': 'download'};
+    store.save();
+    start(paused: true);
+    // The row goes at once; its name and the shared sweep stay owed.
+    expect(store.entries[terminal], isNull);
+    expect(engine.cleanup.pending.map((n) => n.split('/').last).toSet(), {
+      terminalName,
+    });
+    expect(store.setting('cleanupSharedSweepOwedV1'), '1');
+    expect(jsonDecode(store.setting(SyncCleanup.purgeKey)!)['step'], 'done');
+    expect(terminalFile.existsSync(), isTrue);
+    engine.tree.phoneFolders!.setPaused(false);
+    await passes();
+    expect(terminalFile.existsSync(), isFalse);
+    expect(orphanFile.existsSync(), isFalse);
+    expect(engine.cleanup.pending, isEmpty);
+    expect(store.setting('cleanupSharedSweepOwedV1'), isNull);
+    expect(phone('Music/keep.mp3').readAsStringSync(), 'live file');
+  });
+
+  test('spec #62 fix round 2: a stop right after the owed shared sweep is '
+      'cleared leaves its names pending; the orphan goes after the '
+      'restart', () async {
+    const orphanName = 'phone-download-32345678901234567890123456789012';
+    final orphan = File('$staging/$orphanName');
+    write(orphan, 'orphan staging bytes');
+    write(phone('Music/keep.mp3'), 'live file');
+    start(paused: true);
+    expect(store.setting('cleanupSharedSweepOwedV1'), '1');
+    engine.tree.phoneFolders!.setPaused(false);
+    (store as _StopAfterSweepManifest).armed = true;
+    await expectLater(engine.tick(), throwsStateError);
+    // The debt is cleared, but its names are already pending.
+    expect(store.setting('cleanupSharedSweepOwedV1'), isNull);
+    expect(engine.cleanup.pending.map((n) => n.split('/').last).toSet(), {
+      orphanName,
+    });
+    engine.close();
+    open = false;
+    store = Manifest(Directory('${fixture.path}/profile'));
+    start();
+    await passes();
+    expect(orphan.existsSync(), isFalse);
+    expect(engine.cleanup.pending, isEmpty);
+    expect(phone('Music/keep.mp3').readAsStringSync(), 'live file');
+  });
 
   group('AC1 mapping and names', () {
     test('the three top folders resolve to the phone folders; Videos is '
@@ -659,13 +740,21 @@ void main() {
         expect(cloud.versions['Music/same.mp3'], versionOfSame);
         expect(store.entries['Music/same.mp3']?.status, 'current local');
         expect(store.entries['Music/same.mp3']?.conflict, isNull);
-        expect(store.entries['Documents/diff.txt']?.conflict, isNotNull);
-        expect(phone('Documents/diff.txt').readAsStringSync(), 'phone version');
+        // Different content keeps both by itself (spec #62): the cloud
+        // version takes the name and the phone's is a conflict copy beside
+        // it, renamed (never overwritten) and uploaded as its own file.
+        expect(store.entries['Documents/diff.txt']?.conflict, isNull);
+        expect(phone('Documents/diff.txt').readAsStringSync(), 'cloud version');
+        final aside = store.entries.keys.singleWhere(
+          (k) => k.startsWith('Documents/diff (conflict '),
+        );
+        expect(phone(aside).readAsStringSync(), 'phone version');
+        expect(utf8.decode(cloud.files[aside]!), 'phone version');
         expect(
           utf8.decode(cloud.files['Documents/diff.txt']!),
           'cloud version',
         );
-        expect(cloud.uploads, 1);
+        expect(cloud.uploads, 2);
       },
     );
   });
@@ -980,9 +1069,14 @@ void main() {
       expect(engine.message, isNot(contains(phoneFoldersMovedNotice)));
       expect(utf8.decode(cloud.files['Documents/edit.txt']!), 'unsynced edit');
       expect(cloud.files.keys, contains('Videos/v.mp4'));
-      // The phone's different file meets the cloud's: both kept.
-      expect(store.entries['Music/diff.mp3']?.conflict, isNotNull);
+      // The phone's different file meets the cloud's: both kept, as files
+      // (spec #62): the cloud's at the name, the phone's beside it.
+      expect(store.entries['Music/diff.mp3']?.conflict, isNull);
       expect(utf8.decode(cloud.files['Music/diff.mp3']!), 'cloud diff');
+      final aside = cloud.files.keys.singleWhere(
+        (k) => k.startsWith('Music/diff (conflict '),
+      );
+      expect(utf8.decode(cloud.files[aside]!), 'phone diff');
       // Only the conflict check downloads: nothing is re-downloaded.
       expect(cloud.completedDownloads - downloads, 1);
     });

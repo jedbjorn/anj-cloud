@@ -247,12 +247,9 @@ SyncStatus deriveStatus({
   if (unpaired ||
       message.startsWith('Paused:') ||
       message.startsWith('Storage upgrade pending') ||
-      entries.any(
-        (e) =>
-            e.conflict != null ||
-            isSizeRefusal(e.status) ||
-            isCantSyncName(e.status),
-      )) {
+      // A file too large for the server is "This device only", never a
+      // reason for Needs attention (spec #62).
+      entries.any((e) => e.conflict != null || isCantSyncName(e.status))) {
     return SyncStatus.attention;
   }
   if (offline) return SyncStatus.offline;

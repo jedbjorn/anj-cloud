@@ -73,25 +73,97 @@ class Evictions {
     manifest.save();
   }
 
+  /// Deletes the private names of a quarantine that cannot finish as proven
+  /// (spec #62). Set by the engine.
+  void Function(List<String> names)? discard;
+
+  /// The conflict-copy name beside a path (the edit/edit rule, spec #62).
+  /// Set by the engine.
+  String Function(String path)? asideName;
+
+  /// Called with a root path a changed quarantine was put back at.
+  void Function(String path)? restored;
+
+  /// A quarantined copy that cannot be released as proven is never a
+  /// Recovery copy (spec #62). Freeing space is no deletion (decision #211):
+  /// bytes only this device has (written into the quarantine while it was
+  /// being freed) go back to the path, or beside it as a conflict copy when
+  /// the path is taken, and sync as an ordinary file. A put-back that fails
+  /// for a passing reason keeps the quarantine and its record for the next
+  /// pass. A copy of exactly the proven cloud version is deleted.
   void retain(Operation op, Entry entry, String reason) {
-    if (op.staged != null && info(op.staged!) != null) {
-      if (!entry.preservedCopies.contains(op.staged)) {
-        entry.preservedCopies.add(op.staged!);
-      }
-      final record = Operation(
-        uniqueId(),
-        'retained',
-        entry.path,
-        staged: op.staged,
-        hash: op.hash,
-        expectedEtag: op.expectedEtag,
-      );
-      manifest.operations[record.id] = record;
+    final staged = op.staged;
+    if (staged == null || info(staged) == null) {
+      manifest.operations.remove(op.id);
+      manifest.save();
+      return;
     }
-    entry.conflict = reason;
-    entry.status = 'conflict';
-    manifest.operations.remove(op.id);
-    manifest.save();
+    if (reason != quarantineChangedConflict && _releaseUnchanged(op, staged)) {
+      // Unlinked under the guard; its records go (the name is absent now).
+      manifest.operations.remove(op.id);
+      manifest.save();
+      discard?.call([staged]);
+      return;
+    }
+    try {
+      rootCurrent();
+      final occupied = tree.statItem(entry.path) != null;
+      final target = occupied ? asideName?.call(entry.path) : entry.path;
+      if (target == null) throw const FileSystemException('No conflict name');
+      final parent = p.posix.dirname(target);
+      if (parent != '.') tree.ensureDirectory(parent);
+      artifacts.native.restore(
+        tree.fd,
+        target,
+        tree.stageFd,
+        p.basename(staged),
+      );
+      tree.own(target);
+      artifacts.consumed(staged);
+      manifest.operations.remove(op.id);
+      manifest.save();
+      restored?.call(target);
+    } on FileSystemException {
+      // A passing failure (a sharing violation, an I/O error): the changed
+      // bytes stay in their quarantine, recorded, and the next pass tries
+      // again. They are never deleted unplaced.
+      entry.status =
+          'Cloud pending: changed bytes are put back at the next pass.';
+      manifest.save();
+    }
+  }
+
+  /// Unlinks the quarantined [staged] bytes only while they are still the
+  /// version this eviction proved in the cloud (spec #62 fix round 2): under
+  /// the release guard, so a save that lands between the comparison and the
+  /// unlink breaks the guard and the bytes stay. False (nothing unlinked)
+  /// when they differ, are unknown, or the guard broke: a changed
+  /// quarantine.
+  bool _releaseUnchanged(Operation op, String staged) {
+    if (op.hash == null) return false;
+    final native = artifacts.native;
+    final name = p.basename(staged);
+    int? fd;
+    try {
+      final held = info(staged);
+      if (held == null) return false;
+      fd = native.guard(tree.stageFd, name, held, links: held.links);
+      if (native.hash(fd) != op.hash) return false;
+      barrier?.call('before-equal-unlink', op, fd);
+      native.valid(fd);
+      native.unlink(fd, tree.stageFd, name);
+      return true;
+    } on FileSystemException {
+      return false;
+    } finally {
+      if (fd != null) {
+        try {
+          native.close(fd);
+        } on FileSystemException {
+          // Already released by the broken guard.
+        }
+      }
+    }
   }
 
   void recover(
@@ -224,11 +296,6 @@ class Evictions {
       entry.status = 'Cloud pending: pending work is retained.';
       return;
     }
-    if (artifacts.hasLegacyOrUncertain) {
-      entry.status =
-          'Cloud pending: untracked or changed recovery files are retained.';
-      return;
-    }
     final fromQuarantine =
         existing?.staged != null && info(existing!.staged!) != null;
     if (!fromQuarantine &&
@@ -269,7 +336,13 @@ class Evictions {
     manifest.save();
     if (!proof(op)) {
       final file = artifacts.reserve(entry.path, 'eviction-proof');
-      await cloud.download(entry.path, file, etag: op.expectedEtag!);
+      try {
+        await cloud.download(entry.path, file, etag: op.expectedEtag!);
+      } catch (_) {
+        // A failed proof download leaves no partial copy (spec #62).
+        discard?.call([tree.durablePath(file)]);
+        rethrow;
+      }
       rootCurrent();
       final actual = await hash(file);
       rootCurrent();

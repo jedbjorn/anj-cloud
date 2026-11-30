@@ -91,7 +91,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 die() { echo "windows_seat: $*" >&2; exit 1; }
-state() { "${virsh[@]}" domstate "$domain" 2>/dev/null | head -1; }
+state() { "${virsh[@]}" domstate "$domain" 2>/dev/null | sed -n 1p; }
 guest() { ssh "${ssh_opts[@]}" "$user@$host" "$@"; }
 boot_id() { cat "$proc_root/sys/kernel/random/boot_id"; }
 
@@ -115,8 +115,8 @@ unlock() { exec 9>&-; }
 # field 22) and boot_halo. Dies unless every field is present, with domid
 # and qemu_start numeric.
 read_boot() {
-  boot_uuid="$("${virsh[@]}" domuuid "$domain" 2>/dev/null | head -1)" || true
-  boot_domid="$("${virsh[@]}" domid "$domain" 2>/dev/null | head -1)" || true
+  boot_uuid="$("${virsh[@]}" domuuid "$domain" 2>/dev/null | sed -n 1p)" || true
+  boot_domid="$("${virsh[@]}" domid "$domain" 2>/dev/null | sed -n 1p)" || true
   boot_halo="$(cat "$proc_root/sys/kernel/random/boot_id" 2>/dev/null)" || true
   local pids
   pids="$(pgrep -f -- "^[^ ]*qemu-system-[^ ]* -name guest=${domain}," || true)"
@@ -132,7 +132,7 @@ read_boot() {
 }
 
 # One field of the lease (key=value lines; never sourced).
-lease_field() { sed -n "s/^$1=//p" "$lease" 2>/dev/null | head -1; }
+lease_field() { sed -n "s/^$1=//p" "$lease" 2>/dev/null | sed -n 1p; }
 
 # Whether the lease describes the boot running now (any owner). An empty
 # field never matches.
@@ -178,7 +178,7 @@ preflight() {
   if [ "$max" = infinity ]; then
     # No slice limit: the headroom is what the host itself has available.
     local avail
-    avail=$(sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\) kB$/\1/p' "$proc_root/meminfo" 2>/dev/null | head -1) || true
+    avail=$(sed -n 's/^MemAvailable:[[:space:]]*\([0-9]*\) kB$/\1/p' "$proc_root/meminfo" 2>/dev/null | sed -n 1p) || true
     [[ "$avail" =~ ^[0-9]+$ ]] || die "cannot read host MemAvailable ($proc_root/meminfo) and machine.slice has no limit"
     free=$(( avail / 1048576 ))
     source="host MemAvailable (machine.slice has no limit)"
@@ -267,7 +267,7 @@ forward_check() {
   server_pid=$!
   local hport="" i
   for i in $(seq 1 50); do
-    hport=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$dir/server.log" | head -1)
+    hport=$(sed -n 's/.*port \([0-9]*\).*/\1/p' "$dir/server.log" | sed -n 1p)
     [ -n "$hport" ] && break; sleep 0.1
   done
   [ -n "$hport" ] || die "test server did not start"

@@ -16,7 +16,8 @@ say who and which devices may connect.
 
 - **Sync your files between your own devices.** Each device keeps a local folder in step with the household
   cloud. Folders can stay in the cloud and download only when opened, and local space can be freed without
-  deleting anything remotely. Conflicts keep both versions.
+  deleting anything remotely. Conflicts resolve themselves: an edit made on two devices keeps both versions as
+  ordinary files, and a deletion wins over edits. Deleted means gone: nothing is left behind to clear.
 - **Share folders inside the household.** An owner shares a folder with other household accounts, read only or
   editable, and the recipients see it as "Shared by ...".
 - **Pair a device with a code.** An admin creates a one-time code (ten minutes). Typing it on a new device

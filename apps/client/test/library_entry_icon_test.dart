@@ -159,8 +159,9 @@ void main() {
             entry(path, 'directory'),
           entry('Music/Track.Mp3'),
           entry('Music/Transfer.flac'),
-          entry('Music/Blocked.wav', 'unsupported')
-            ..['status'] = 'Unsupported item',
+          // A failed row (spec #62: unsupported items have no row).
+          entry('Music/Blocked.wav')
+            ..['status'] = 'pending: the server refused it',
         ]
         ..syncing = {'Music/Transfer.flac'};
       addTearDown(() {
@@ -187,10 +188,6 @@ void main() {
         contains('Syncing\nTransfer.flac'),
       );
       expect(keyed('entry-icon:Music/Transfer.flac'), findsNothing);
-      expect(
-        tester.widget<Icon>(keyed('entry-icon:Music/Blocked.wav')).icon,
-        Icons.block,
-      );
       expect(
         find.descendant(
           of: keyed('badge:Music/Blocked.wav'),

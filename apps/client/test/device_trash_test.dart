@@ -133,8 +133,9 @@ class _TrashCloud extends FakeCloud implements TrashApi {
   }
 }
 
-/// Spec #44: one-step delete into Trash, Undo, the device trash and its
-/// 7-day purge, and the migration of earlier deletion rows.
+/// Spec #44 as spec #62 leaves it: one-step delete into the server Trash and
+/// Undo. No deletion makes a device copy any more; device-Trash entries an
+/// earlier version made still list, restore and expire after trash_days.
 void main() {
   setUpAll(() => SyncEngine.debugTopDeleteSettleAll = Duration.zero);
   tearDownAll(() => SyncEngine.debugTopDeleteSettleAll = null);
@@ -213,9 +214,31 @@ void main() {
           },
       ]);
 
+  /// A device-Trash entry as an earlier version made it (spec #44): the
+  /// preserved copy, its owned staging record and the `trash` record. No
+  /// deletion makes one now (spec #62).
+  Future<DeviceTrashItem> trashed(String name) async {
+    final path = await uploaded(name, 'copy of $name');
+    delete([path]);
+    await engine.tick();
+    final copy = engine.artifacts.reserve(path, 'preserved');
+    copy.writeAsStringSync('copy of $name', flush: true);
+    engine.artifacts.complete(copy);
+    final record =
+        Operation(uniqueId(), deviceTrashKind, path, staged: tree.durablePath(copy))
+          ..data = {
+            'at': now.millisecondsSinceEpoch,
+            'size': 'copy of $name'.length,
+            'names': [tree.durablePath(copy)],
+          };
+    store.operations[record.id] = record;
+    store.save();
+    return engine.deviceTrash.items().singleWhere((c) => c.id == record.id);
+  }
+
   group('AC1: delete is one step and leaves no row to dismiss', () {
-    test('a file whose deleted-version hash is unknown: the row goes, its '
-        'copy is in the device trash, the item in the server trash', () async {
+    test('a file whose deleted-version hash is unknown: the row goes with no '
+        'device copy; the item is in the server trash', () async {
       final path = await uploaded('unknown.txt', 'only this version');
       forgetHash(path);
       final result = delete([path]);
@@ -227,23 +250,16 @@ void main() {
       await engine.tick();
       expect(await visible(path), isFalse);
       expect(ops('retained'), isEmpty);
-      expect(engine.recovery.describe(path), isNull);
-      final copy = engine.deviceTrash.items().single;
-      expect(copy.path, path);
-      expect(copy.at, now.millisecondsSinceEpoch);
-      expect(
-        File(ops('trash').single.staged!).readAsStringSync(),
-        'only this version',
-      );
+      expect(engine.deviceTrash.items(), isEmpty);
+      expect(store.entries.containsKey(path), isFalse);
+      expect(staged().where((n) => n.startsWith('preserved-')), isEmpty);
       final server = (await cloud.listTrash())!.items.single;
       expect(server.path, path);
-      // One entry per deletion: the device copy joins the server item.
       final listing = await engine.trashListing();
       final entries = (listing['entries'] as List).cast<Map>();
       expect(entries, hasLength(1));
       expect(entries.single['serverId'], server.id);
-      expect(entries.single['deviceId'], copy.id);
-      expect(entries.single['onlyDevice'], isFalse);
+      expect(entries.single['deviceId'], isNull);
       expect(listing['note'], isNull);
     });
 
@@ -329,24 +345,6 @@ void main() {
     });
 
     test(
-      'after the server acknowledged a copy it could not prove: restored '
-      'from the server, and the device copy is released as redundant',
-      () async {
-        final path = await uploaded('unproven.txt', 'unproven bytes');
-        forgetHash(path);
-        final at = delete([path])['at'] as int;
-        await engine.tick();
-        expect(engine.deviceTrash.items(), hasLength(1));
-        await engine.undoDelete([path], at);
-        await engine.tick();
-        await engine.tick();
-        expect(local(path).readAsStringSync(), 'unproven bytes');
-        expect(engine.deviceTrash.items(), isEmpty);
-        expect(staged().where((n) => n.startsWith('preserved-')), isEmpty);
-      },
-    );
-
-    test(
       'a name taken meanwhile gets "(restored)"; nothing is overwritten',
       () async {
         final path = await uploaded('taken.txt', 'deleted bytes');
@@ -386,15 +384,7 @@ void main() {
     });
   });
 
-  group('AC5: the device trash', () {
-    Future<DeviceTrashItem> trashed(String name) async {
-      final path = await uploaded(name, 'copy of $name');
-      forgetHash(path);
-      delete([path]);
-      await engine.tick();
-      return engine.deviceTrash.items().singleWhere((c) => c.path == path);
-    }
-
+  group('AC5: device-Trash entries an earlier version made', () {
     test('purged after exactly trash_days: kept at 6 days 23 hours, gone at '
         '7 days plus 1 second, and its space freed', () async {
       final copy = await trashed('purge.txt');
@@ -443,18 +433,22 @@ void main() {
         await engine.tick();
         await engine.tick();
         expect(cloud.files[first.path], 'copy of copy.txt'.codeUnits);
-        // Taken: deleted again (unproven), then a new file at the path.
-        forgetHash(first.path);
-        delete([first.path]);
-        await engine.tick();
+        // Taken: another earlier entry, and a new file at the path.
+        final second = await trashed('copy-again.txt');
+        store.operations[second.id] = Operation(
+          second.id,
+          deviceTrashKind,
+          first.path,
+          staged: store.operations[second.id]!.staged,
+        )..data = Map<String, dynamic>.from(store.operations[second.id]!.data);
+        store.save();
         local(first.path).writeAsStringSync('newer', flush: true);
-        final second = engine.deviceTrash.items().single;
         final again = await engine.trashRestore(deviceId: second.id);
         expect(again['path'], '$dir/copy (restored).txt');
         expect(local(first.path).readAsStringSync(), 'newer');
         expect(
           local('$dir/copy (restored).txt').readAsStringSync(),
-          'copy of copy.txt',
+          'copy of copy-again.txt',
         );
         // Delete now and Empty.
         final a = await trashed('a.txt');
@@ -489,143 +483,53 @@ void main() {
       },
     );
 
-    test(
-      'migration: earlier deletion rows move into the device trash on the '
-      'first pass (their clock starts then); conflict copies keep their rows',
-      () async {
-        SyncEngine.debugDeletionRecoveryRows = true;
-        addTearDown(() => SyncEngine.debugDeletionRecoveryRows = false);
-        // An earlier version's rows: a deletion copy and a never-uploaded file
-        // removed locally, both Recovery rows.
-        final deleted = await uploaded('old-delete.txt', 'old deletion');
-        forgetHash(deleted);
-        delete([deleted]);
-        await engine.tick();
-        const unsynced = '$dir/never-uploaded.txt';
-        local(unsynced).writeAsStringSync('never uploaded', flush: true);
-        cloud.uploadError = const CloudFailure('Write failed');
-        await engine.tick();
-        local(unsynced).deleteSync();
-        await engine.tick();
-        cloud.uploadError = null;
-        // A replacement: another device's version replaced this one; the local
-        // version is a recovery copy of a live row (not a deletion).
-        final replaced = await uploaded('replaced.txt', 'local version');
-        cloud.put(replaced, 'remote version');
-        await engine.tick();
-        for (final path in [deleted, unsynced, replaced]) {
-          expect(engine.recovery.describe(path), isNotNull, reason: path);
-          expect(await visible(path), isTrue, reason: path);
-        }
-        // The update.
-        SyncEngine.debugDeletionRecoveryRows = false;
-        now = now.add(const Duration(days: 30));
-        await engine.tick();
-        for (final path in [deleted, unsynced]) {
-          expect(await visible(path), isFalse, reason: path);
-          expect(engine.recovery.describe(path), isNull, reason: path);
-        }
-        final items = engine.deviceTrash.items();
-        expect({for (final c in items) c.path}, {deleted, unsynced});
-        expect(items.every((c) => c.at == now.millisecondsSinceEpoch), isTrue);
-        expect(engine.recovery.describe(replaced), isNotNull);
-        expect(await visible(replaced), isTrue);
-        expect(ops('retained').where((o) => o.path == replaced), hasLength(1));
-      },
-    );
   });
 
-  group('review fixes', () {
-    test(
-      'C1: edited here, then deleted: Undo and Restore bring back the '
-      'edited bytes; the older server version is left in its trash',
-      () async {
-        final path = await uploaded('edited.txt', 'version one');
-        // Edited, then deleted before any pass sent the edit.
-        local(path).writeAsStringSync('version two, edited here', flush: true);
-        final at = delete([path])['at'] as int;
-        await engine.tick();
-        await engine.tick();
-        expect(cloud.files.containsKey(path), isFalse);
-        expect(cloud.trash.values.single.files[''], 'version one'.codeUnits);
-        final copy = engine.deviceTrash.items().single;
-        expect(copy.changed, isTrue);
-        final entry =
-            ((await engine.trashListing())['entries'] as List).single as Map;
-        expect((entry['deviceFirst'], entry['serverId'] != null), (true, true));
-        final undo = await engine.undoDelete([path], at);
-        expect(((undo['results'] as List).single as Map)['result'], 'restored');
-        expect(local(path).readAsStringSync(), 'version two, edited here');
-        expect(cloud.batches, isEmpty, reason: 'the server item is not used');
-        await engine.tick();
-        await engine.tick();
-        expect(cloud.files[path], 'version two, edited here'.codeUnits);
-        expect(cloud.trash, hasLength(1));
-        // Restore from the Trash view picks the device copy too.
-        local(path).writeAsStringSync('version three', flush: true);
-        delete([path]);
-        await engine.tick();
-        await engine.tick();
-        final listing = await engine.trashListing();
-        final again = (listing['entries'] as List).cast<Map>().firstWhere(
-          (e) => e['deviceFirst'] == true,
-        );
-        await engine.trashRestore(
-          serverId: again['serverId'] as String?,
-          deviceId: again['deviceId'] as String?,
-        );
-        expect(local(path).readAsStringSync(), 'version three');
-      },
-    );
+  group('review fixes, as spec #62 leaves them', () {
+    test('C1: edited here, then deleted: the deletion wins; Undo brings '
+        'back the server\'s version', () async {
+      final path = await uploaded('edited.txt', 'version one');
+      local(path).writeAsStringSync('version two, edited here', flush: true);
+      final at = delete([path])['at'] as int;
+      await engine.tick();
+      expect(local(path).existsSync(), isFalse);
+      expect(engine.deviceTrash.items(), isEmpty);
+      await engine.undoDelete([path], at);
+      await engine.tick();
+      await engine.tick();
+      expect(local(path).readAsStringSync(), 'version one');
+    });
 
-    test('C2: against a gateway without Trash every deleted file keeps a '
-        'device copy, and Undo restores from it', () async {
+    test('C2: against a gateway without Trash the delete proceeds with no '
+        'Undo and no device copy', () async {
       cloud.trashRoutes = false;
       store.deleteSetting('serverTrashChecked');
       final path = await uploaded('old-gateway.txt', 'known bytes');
       expect(engine.deviceTrash.serverTrash, isFalse);
-      final at = delete([path])['at'] as int;
-      await engine.tick();
+      expect(delete([path])['undoable'], isFalse);
       await engine.tick();
       expect(local(path).existsSync(), isFalse);
-      expect(engine.deviceTrash.items().single.path, path);
-      final undo = await engine.undoDelete([path], at);
-      expect(((undo['results'] as List).single as Map)['result'], 'restored');
-      expect(local(path).readAsStringSync(), 'known bytes');
-      await engine.tick();
-      await engine.tick();
-      expect(cloud.files[path], 'known bytes'.codeUnits);
-      // Once the routes are seen, the normal release rules apply again.
-      cloud.trashRoutes = true;
-      store.deleteSetting('serverTrashChecked');
-      final other = await uploaded('new-gateway.txt', 'released');
-      expect(engine.deviceTrash.serverTrash, isTrue);
-      delete([other]);
-      await engine.tick();
-      expect(engine.deviceTrash.items().where((c) => c.path == other), isEmpty);
+      expect(cloud.files.containsKey(path), isFalse);
+      expect(engine.deviceTrash.items(), isEmpty);
+      expect(store.entries.containsKey(path), isFalse);
     });
 
-    test('C3: only the copy the delete produced goes to the trash; a '
-        'replacement copy of the same row keeps its Recovery row', () async {
+    test('C3: a replacement keeps no copy; a later delete leaves nothing',
+        () async {
       final path = await uploaded('mixed.txt', 'local version');
       cloud.put(path, 'remote version');
       await engine.tick();
       expect(local(path).readAsStringSync(), 'remote version');
-      expect(engine.recovery.describe(path), isNotNull);
-      delete([path]);
+      expect(ops('retained'), isEmpty);
+      expect(store.entries[path]!.preservedCopies, isEmpty);
+      // The scan sees the installed file before it is selected again.
+      await engine.tick();
+      expect(delete([path])['accepted'], 1);
       await engine.tick();
       await engine.tick();
-      // The deleted version is known and held by the server: released. The
-      // replacement copy is not the delete's: it stays a Recovery row.
       expect(engine.deviceTrash.items(), isEmpty);
-      final kept = engine.recovery.describe(path)!;
-      expect(
-        (kept['paths'] as List).map(
-          (s) => File(s as String).readAsStringSync(),
-        ),
-        ['local version'],
-      );
-      expect(await visible(path), isTrue);
+      expect(store.entries.containsKey(path), isFalse);
+      expect(staged().where((n) => n.startsWith('preserved-')), isEmpty);
     });
 
     test('C4: a pass learns trash_days; a 30-day server does not purge at '
@@ -634,10 +538,7 @@ void main() {
       store.deleteSetting('serverTrashChecked');
       await engine.tick();
       expect(engine.deviceTrash.days, 30);
-      final path = await uploaded('month.txt', 'kept a month');
-      forgetHash(path);
-      delete([path]);
-      await engine.tick();
+      await trashed('month.txt');
       final start = now;
       now = start.add(const Duration(days: 8));
       await engine.tick();

@@ -539,7 +539,7 @@ class _LibraryEntryCardState extends State<LibraryEntryCard> {
               '${entry['effectiveRetention'] == 'cloud' ? 'Cloud-only' : 'Local and cloud'} · on this device${row.contextOnly ? '\nParent context for matching items' : ''}',
           child: Chip(
             key: ValueKey('badge:${row.path}'),
-            label: Text(badge.label),
+            label: Text(badgeLabel(entry)),
             labelStyle: TextStyle(color: badgeColors.foreground, fontSize: 12),
             // No background: the row surface shows through (plain tone).
             backgroundColor: badgeColors.background ?? Colors.transparent,
@@ -611,7 +611,7 @@ class _LibraryEntryCardState extends State<LibraryEntryCard> {
                 (widget.menu != null && !widget.selecting ? 48 : 0) -
                 (entry['synthetic'] == true
                     ? 0
-                    : _badgeWidth(context, badge.label, scaler));
+                    : _badgeWidth(context, badgeLabel(entry), scaler));
             final split = touch && narrow && room >= scaler.scale(120);
             final inline = !narrow
                 ? controls

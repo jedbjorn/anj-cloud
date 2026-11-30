@@ -28,27 +28,14 @@ final _tooLarge = tooLargeMessage(64 * 1024 * 1024);
 
 /// One synthetic row per badge, as the projection would report it.
 final _samples = <RowBadge, Map<String, dynamic>>{
-  RowBadge.recoveryCopy: _file(
-    'recovered.txt',
-    status: 'removed locally',
-    extra: {
-      'hasRecovery': true,
-      'preservedCopies': ['/private/preserved-1'],
-    },
-  ),
   RowBadge.conflict: _file(
     'plan.txt',
     status: 'conflict',
     extra: {'conflict': 'changed on another device'},
   ),
-  // SC-033: refused as too large, as projectEntry reports it.
   RowBadge.needsAttention: _file(
     'video.mkv',
-    status: _tooLarge,
-    extra: {
-      'syncPending': true,
-      'presentationErrors': [_tooLarge],
-    },
+    status: 'pending: the server refused it',
   ),
   RowBadge.editing: _file(
     'notes.odt',
@@ -59,6 +46,14 @@ final _samples = <RowBadge, Map<String, dynamic>>{
       'workingCopies': [
         {'id': 'session'},
       ],
+    },
+  ),
+  // Spec #62: refused as too large, as projectEntry reports it.
+  RowBadge.deviceOnly: _file(
+    'film.mkv',
+    status: _tooLarge,
+    extra: {
+      'tooLarge': {'limit': 64 * 1024 * 1024},
     },
   ),
   RowBadge.queued: _file('draft.txt', status: 'queued'),
@@ -83,13 +78,13 @@ ThemeData _theme(Brightness brightness) => ThemeData(
 
 void main() {
   group('precedence', () {
-    test('order is Recovery copy > Conflict > Needs attention > Editing > '
-        'Queued > Cloud > Local', () {
+    test('order is Conflict > Needs attention > Editing > This device only '
+        '> Queued > Cloud > Local', () {
       expect(RowBadge.values.map((b) => b.label), [
-        'Recovery copy',
         'Conflict',
         'Needs attention',
         'Editing',
+        'This device only',
         'Queued',
         'Cloud',
         'Local',
@@ -99,26 +94,20 @@ void main() {
     test('each badge outranks every lower one on the same row', () {
       // A row where every condition holds, then each top reason is removed.
       var row = <String, dynamic>{
-        ..._file('all.txt', status: 'removed locally', policy: 'cloud'),
-        'hasRecovery': true,
-        'preservedCopies': ['/private/preserved-1'],
+        ..._file('all.txt', status: 'queued', policy: 'cloud'),
+        'syncPending': true,
         'conflict': 'changed on another device',
-        'presentationErrors': [_tooLarge],
+        'presentationErrors': ['Working copy pending: disk full'],
         'workingCopies': [
           {'id': 'session'},
         ],
       };
-      expect(rowBadge(row), RowBadge.recoveryCopy);
-      // Not terminal any more (still dispatching): the conflict shows.
-      row = {...row, 'syncPending': true};
       expect(rowBadge(row), RowBadge.conflict);
       row = {...row}..remove('conflict');
       expect(rowBadge(row), RowBadge.needsAttention);
       row = {
         ...row,
         'status': 'Cloud pending: editor working copies stay pinned.',
-        'hasRecovery': false,
-        'preservedCopies': [],
         'presentationErrors': [],
       };
       expect(rowBadge(row), RowBadge.editing);
@@ -163,18 +152,8 @@ void main() {
       test(badge.label, () => expect(rowBadge(entry), badge));
     }
 
-    test('needs-attention states: too large, refused, failed, unsupported', () {
+    test('needs-attention states: refused, failed', () {
       for (final entry in [
-        // projectEntry reports a size refusal as a presentation error.
-        for (final status in [_tooLarge, tooLargeMessage(null, guess: true)])
-          _file(
-            'a',
-            status: status,
-            extra: {
-              'syncPending': true,
-              'presentationErrors': [status],
-            },
-          ),
         _file('c', status: 'upload failed: server unavailable'),
         _file('d', status: 'pending: connection reset'),
         _file(
@@ -183,7 +162,6 @@ void main() {
               'Cloud pending: filesystem guard refused; file is busy, changed, '
               'linked or unsupported.',
         ),
-        {..._file('f'), 'kind': 'unsupported'},
       ]) {
         expect(rowBadge(entry), RowBadge.needsAttention, reason: entry['path']);
         // Same predicate as the amber bar.
@@ -203,20 +181,34 @@ void main() {
       );
     });
 
-    test('SC-033: a too-large row shows Needs attention, not Queued', () {
-      final entry = _samples[RowBadge.needsAttention]!;
-      expect(hasQueuedWork(entry), isTrue, reason: 'it was Queued before');
-      expect(fileBadge(entry), 'Needs attention');
+    test('spec #62: a too-large row is This device only (over N MB), never '
+        'amber or Queued', () {
+      for (final status in [_tooLarge, tooLargeMessage(null, guess: true)]) {
+        final entry = _file(
+          'a',
+          status: status,
+          extra: {
+            'tooLarge': {'limit': 250 * 1024 * 1024},
+          },
+        );
+        expect(fileBadge(entry), 'This device only (over 250 MB)');
+        expect(needsAttention(entry), isFalse);
+        expect(hasProblem(entry), isFalse);
+      }
+      expect(
+        fileBadge(_file('b', status: _tooLarge, extra: {'tooLarge': {}})),
+        'This device only',
+      );
     });
 
     test('tones follow decision #60', () {
       expect(
         {for (final b in RowBadge.values) b.label: b.tone},
         {
-          'Recovery copy': BadgeTone.recovery,
           'Conflict': BadgeTone.attention,
           'Needs attention': BadgeTone.attention,
           'Editing': BadgeTone.editing,
+          'This device only': BadgeTone.local,
           'Queued': BadgeTone.plain,
           'Cloud': BadgeTone.cloud,
           'Local': BadgeTone.local,
@@ -352,7 +344,7 @@ void main() {
           final path = entry['path'] as String;
           final chip = tester.widget<Chip>(find.byKey(ValueKey('badge:$path')));
           final colors = palette[badge.tone];
-          expect((chip.label as Text).data, badge.label);
+          expect((chip.label as Text).data, badgeLabel(entry));
           expect(chip.labelStyle!.color, colors.foreground, reason: path);
           expect(
             chip.backgroundColor,
@@ -386,10 +378,10 @@ void main() {
               .color;
         }
 
-        for (final path in ['recovered.txt', 'plan.txt', 'video.mkv']) {
+        for (final path in ['plan.txt', 'video.mkv']) {
           expect(bar(path), attentionBarColor, reason: path);
         }
-        for (final path in ['notes.odt', 'draft.txt', 'photo.jpg']) {
+        for (final path in ['notes.odt', 'film.mkv', 'draft.txt', 'photo.jpg']) {
           expect(bar(path), Colors.transparent, reason: path);
         }
 

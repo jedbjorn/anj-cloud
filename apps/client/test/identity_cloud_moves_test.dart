@@ -652,18 +652,24 @@ void main() {
     });
 
     test('a pending upload, the item moved and edited in the cloud: the '
-        'ordinary edit/edit conflict, both kept', () async {
+        'ordinary edit/edit conflict, resolved by itself (spec #62)', () async {
       await pendingUpload();
       await cloud.moveElsewhere('Docs/report.txt', 'Archive/r.txt');
       cloud.put('Archive/r.txt', 'edited in the cloud');
       await ticks();
-      expect(fs.renames, ['Docs/report.txt -> Archive/r.txt']);
-      expect(cloud.calls.where((c) => c.startsWith('PUT')), isEmpty);
+      expect(fs.renames.first, 'Docs/report.txt -> Archive/r.txt');
       expect(remote('Archive/r.txt'), 'edited in the cloud');
-      expect(disk('Archive/r.txt'), 'edited here');
-      final row = store.entries['Archive/r.txt']!;
-      expect(row.conflict, isNotNull);
-      expect(File(row.remoteCopy!).readAsStringSync(), 'edited in the cloud');
+      expect(disk('Archive/r.txt'), 'edited in the cloud');
+      expect(store.entries['Archive/r.txt']!.conflict, isNull);
+      // This device's edit is an ordinary file beside it, set aside by one
+      // local rename and uploaded under its own name.
+      final aside = fs.renames[1].split(' -> ').last;
+      expect(aside, startsWith('Archive/r (conflict '));
+      expect(disk(aside), 'edited here');
+      expect(
+        cloud.calls.where((c) => c.startsWith('PUT')),
+        everyElement(contains('(conflict ')),
+      );
     });
 
     test('renamed here to A, in the cloud to B: the cloud name wins, the '
@@ -813,8 +819,8 @@ void main() {
         // The edit made while held uploads as an edit of the moved file.
         expect(remote('Archive/Trip/deep/b.jpg'), 'b2 edited here');
         expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
-        expect(store.entries['Archive/Trip/a.jpg']?.status, 'deleted');
-        expect(store.entries['Archive/Trip/a.jpg']!.expectedPresent, isFalse);
+        // Deleted means gone (spec #62): no row is kept for it.
+        expect(store.entries.containsKey('Archive/Trip/a.jpg'), isFalse);
         expect(
           store.operations.values.where((o) => o.kind == 'delete'),
           isEmpty,

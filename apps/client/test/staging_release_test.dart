@@ -14,24 +14,6 @@ import 'package:anj_cloud/platform/native/native_root_fs.dart';
 import 'fakes.dart';
 import 'test_platform.dart';
 
-/// Server-qualified folder deletion: removes exactly the named subtree.
-class _FolderCloud extends FakeCloud {
-  @override
-  bool get safeFolderDeletion => true;
-  @override
-  Future<void> deleteFolder(
-    String path, {
-    required Map<String, String> versions,
-  }) async {
-    check();
-    for (final key in files.keys.toList()) {
-      if (key == path || p.posix.isWithin(path, key)) remove(key);
-    }
-    directories.removeWhere((d) => d == path || p.posix.isWithin(path, d));
-    this.versions.removeWhere((d, _) => d == path || p.posix.isWithin(path, d));
-  }
-}
-
 /// The PUT lands, but its response omits the version; another writer
 /// replaces the file before the version is read back separately.
 class _ReadBackCloud extends FakeCloud {
@@ -55,14 +37,9 @@ class _ReadBackCloud extends FakeCloud {
 /// Spec #12 (decision #37): redundant staging copies are released only when
 /// the server provably holds the same bytes; everything else is retained.
 void main() {
-  // The release rules and the Recover/Dismiss primitives as such; the
-  // device trash that now takes deletion copies (spec #44) is covered by
-  // device_trash_test.dart.
-  setUpAll(() => SyncEngine.debugDeletionRecoveryRows = true);
-  tearDownAll(() => SyncEngine.debugDeletionRecoveryRows = false);
+  // Spec #62: a deletion's copies go with its row, with no release proof;
+  // the release rules still govern upload snapshots and working copies.
   const dir = 'Documents/issue/run';
-  const pending =
-      'Reconciled. Busy or uncertain Cloud releases remain pending.';
   late Directory fixture;
   late RootTree tree;
   late Manifest store;
@@ -145,14 +122,6 @@ void main() {
       Map<String, dynamic>.from(
         await projectEntry(engine, store.entries[path]!),
       );
-  Future<List<LibraryRow>> rows() async => libraryRows(
-    [
-      for (final entry in store.entries.values)
-        Map<String, dynamic>.from(await projectEntry(engine, entry)),
-    ],
-    LibraryTab.home,
-    {},
-  );
   Future<void> uploaded(String name, String text) async {
     local(name).writeAsStringSync(text, flush: true);
     await engine.tick();
@@ -201,224 +170,11 @@ void main() {
     },
   );
 
-  test('single and bulk Delete Everywhere release identical copies; rows disappear', () async {
-    for (final name in ['b.txt', 'c.txt', 'd.txt']) {
-      await uploaded(name, name[0] * 40);
-    }
-    Map<String, dynamic> target(String path) => {
-      'path': path,
-      'kind': 'file',
-      'selectionVersion': engine.selectionVersion(store.entries[path]!),
-    };
-    expect(
-      engine.applyBulk('delete', [
-        target('$dir/b.txt'),
-        target('$dir/c.txt'),
-      ])['accepted'],
-      2,
-    );
-    engine.requestDelete('$dir/d.txt');
-    await engine.tick();
-    for (final name in ['b.txt', 'c.txt', 'd.txt']) {
-      final path = '$dir/$name';
-      expect(cloud.files.containsKey(path), isFalse);
-      expect(local(name).existsSync(), isFalse);
-      expect(store.entries[path]!.status, 'deleted');
-      expect(store.entries[path]!.preservedCopies, isEmpty);
-      expect(retained(path), isEmpty);
-      expect(records(path), isEmpty);
-      final projection = await project(path);
-      expect(hasQueuedWork(projection), isFalse);
-      expect(visibleInLibrary(projection), isFalse);
-    }
-    expect(staged('preserved-'), isEmpty);
-    expect(staged('upload-'), isEmpty);
-    final library = await rows();
-    expect(library.where((r) => r.path.endsWith('.txt')), isEmpty);
-    expect(library.where((r) => r.attention), isEmpty);
-    expect(engine.message, 'Reconciled.');
-    await engine.tick();
-    expect(cloud.deletes, 3);
-  });
 
-  test(
-    'a deleted copy that differs from the deleted version is a Recovery copy',
-    () async {
-      await uploaded('b.txt', 'uploaded version');
-      engine.requestDelete('$dir/b.txt');
-      local('b.txt').writeAsStringSync('edited after upload', flush: true);
-      for (var pass = 0; pass < 2; pass++) {
-        await engine.tick();
-        expect(cloud.files.containsKey('$dir/b.txt'), isFalse);
-        final copy = retained('$dir/b.txt').single;
-        expect(File(copy.staged!).readAsStringSync(), 'edited after upload');
-        expect(records('$dir/b.txt', 'preserved').single.staged, copy.staged);
-        expect(staged('preserved-'), [p.basename(copy.staged!)]);
-        final projection = await project('$dir/b.txt');
-        expect(projection['status'], 'deleted');
-        expect(fileBadge(projection), 'Recovery copy');
-        expect(hasQueuedWork(projection), isFalse);
-        if (pass == 1) {
-          // The established late-edit guard still offers recovery as new files.
-          expect(projection['conflict'], isNotNull);
-          expect(projection['canRecoverLocalVariants'], isTrue);
-        }
-        final library = await rows();
-        expect(
-          library.where((r) => r.attention).map((r) => r.path),
-          containsAll(['Documents', 'Documents/issue', dir, '$dir/b.txt']),
-        );
-      }
-    },
-  );
 
-  test(
-    'a deleted copy is retained when the deleted version hash is unknown',
-    () async {
-      await uploaded('b.txt', 'uploaded version');
-      // No hash recorded for this version: neither on the entry nor in records.
-      store.entries['$dir/b.txt']!
-        ..remoteHash = null
-        ..remoteHashEtag = null;
-      store.save();
-      expect(records('$dir/b.txt'), isEmpty);
-      engine.requestDelete('$dir/b.txt');
-      await engine.tick();
-      await engine.tick();
-      final copy = retained('$dir/b.txt').single;
-      expect(copy.data['deletedVersionHash'], isNull);
-      expect(File(copy.staged!).readAsStringSync(), 'uploaded version');
-      expect(fileBadge(await project('$dir/b.txt')), 'Recovery copy');
-    },
-  );
 
-  test(
-    'a copy busy at release time is retained and reported until it is free',
-    () async {
-      await uploaded('b.txt', 'uploaded version');
-      final reader = local('b.txt').openSync();
-      try {
-        engine.requestDelete('$dir/b.txt');
-        await engine.tick();
-        expect(retained('$dir/b.txt'), hasLength(1));
-        expect(staged('preserved-'), hasLength(1));
-        expect(engine.message, pending);
-        expect(fileBadge(await project('$dir/b.txt')), 'Recovery copy');
-      } finally {
-        reader.closeSync();
-      }
-      await engine.tick();
-      expect(retained('$dir/b.txt'), isEmpty);
-      expect(staged('preserved-'), isEmpty);
-      expect(engine.message, 'Reconciled.');
-    },
-  );
 
-  test(
-    'a copy modified between hash and unlink keeps its bytes and record',
-    () async {
-      await uploaded('b.txt', 'uploaded version');
-      final trigger = File('${fixture.path}/trigger');
-      final child = await Process.start('python3', [
-        '-c',
-        'import os,sys,time; p=sys.argv[1]\nwhile not os.path.exists(p): time.sleep(.002)\npath=open(p).read();f=os.open(path,os.O_WRONLY|os.O_TRUNC);os.write(f,b"raced writer bytes");os.close(f)',
-        trigger.path,
-      ]);
-      var broken = false;
-      engine.releases.barrier = (point, record, fd) {
-        if (point != 'before-unlink' || record.data['role'] != 'preserved') {
-          return;
-        }
-        trigger.writeAsStringSync(record.staged!);
-        final deadline = DateTime.now().add(const Duration(seconds: 3));
-        while (DateTime.now().isBefore(deadline)) {
-          try {
-            engine.artifacts.native.valid(fd);
-          } on FileSystemException {
-            broken = true;
-            break;
-          }
-          sleep(const Duration(milliseconds: 1));
-        }
-      };
-      engine.requestDelete('$dir/b.txt');
-      await engine.tick();
-      expect(await child.exitCode.timeout(const Duration(seconds: 5)), 0);
-      engine.releases.barrier = null;
-      expect(broken, isTrue);
-      for (var pass = 0; pass < 2; pass++) {
-        final copy = retained('$dir/b.txt').single;
-        expect(File(copy.staged!).readAsStringSync(), 'raced writer bytes');
-        expect(records('$dir/b.txt', 'preserved').single.staged, copy.staged);
-        expect(cloud.files.containsKey('$dir/b.txt'), isFalse);
-        await engine.tick();
-      }
-    },
-  );
 
-  test(
-    'existing profiles converge: the Laptop b/c deletion state is released',
-    () async {
-      for (final name in ['a.txt', 'b.txt', 'c.txt']) {
-        await uploaded(name, name[0] * 40);
-      }
-      // Rebuild the state written by b35f858: every upload left a confirmed
-      // upload-* snapshot, and Delete Everywhere preserved each file without
-      // recorded deletion facts. Earlier manifests hold no entry version hash.
-      for (final name in ['a.txt', 'b.txt', 'c.txt']) {
-        final path = '$dir/$name';
-        final entry = store.entries[path]!;
-        final snapshot = engine.artifacts.reserve(path, 'upload');
-        final hash = tree.snapshotFile(path, snapshot);
-        engine.artifacts.complete(snapshot, hash: hash, etag: entry.etag);
-        entry
-          ..remoteHash = null
-          ..remoteHashEtag = null;
-        if (name == 'a.txt') continue;
-        engine.preserve(entry);
-        entry
-          ..expectedPresent = false
-          ..etag = null
-          ..status = 'deleted';
-        cloud.remove(path);
-      }
-      store.save();
-      final rootPath = tree.root.path;
-      final stagePath = tree.staging.path;
-      engine.close();
-      tree = RootTree(
-        Directory(rootPath),
-        Directory(stagePath),
-        NativeRootFs(),
-      );
-      store = Manifest(Directory('${fixture.path}/profile'));
-      engine = SyncEngine(store, tree, cloud);
-      expect(staged('preserved-'), hasLength(2));
-      expect(staged('upload-'), hasLength(3));
-      for (final name in ['b.txt', 'c.txt']) {
-        final projection = await project('$dir/$name');
-        expect(fileBadge(projection), 'Recovery copy');
-        expect(hasQueuedWork(projection), isFalse);
-      }
-      await engine.tick();
-      expect(staged('preserved-'), isEmpty);
-      expect(staged('upload-'), isEmpty);
-      for (final name in ['b.txt', 'c.txt']) {
-        expect(retained('$dir/$name'), isEmpty);
-        expect(records('$dir/$name'), isEmpty);
-        expect(visibleInLibrary(await project('$dir/$name')), isFalse);
-      }
-      final library = await rows();
-      expect(library.map((r) => r.path), contains('$dir/a.txt'));
-      expect(library.map((r) => r.path), isNot(contains('$dir/b.txt')));
-      expect(library.map((r) => r.path), isNot(contains('$dir/c.txt')));
-      expect(library.where((r) => r.attention), isEmpty);
-      expect(local('a.txt').readAsStringSync(), 'a' * 40);
-      expect(store.entries['$dir/a.txt']!.status, 'current local');
-      expect(String.fromCharCodes(cloud.files['$dir/a.txt']!), 'a' * 40);
-      expect(engine.message, 'Reconciled.');
-    },
-  );
 
   test(
     'a downloaded file shows no staging files: its linked name is the file',
@@ -453,160 +209,56 @@ void main() {
       await engine.tick();
       expect(local('x.txt').readAsStringSync(), 'y' * 50);
       final artifacts = engine.localArtifacts('$dir/x.txt');
-      if (!tree.native.hardLinks) {
-        // Android renames both downloads into place (decision #123 (2)): only
-        // the preserved version (40) and the check snapshot (40) stay.
-        expect(artifacts['count'], 2);
-        expect(artifacts['kinds'], {'recovery': 1, 'check': 1});
-        expect(artifacts['bytes'], 80);
-        return;
-      }
-      // download-1 and preserved-* share the replaced inode (40) and check-*
-      // is a separate pre-replacement snapshot (40). download-2 is the root
-      // file itself (its install linked it into place), so it is not a
-      // staging file. Three names, two inodes: 80 bytes, not 120.
-      expect(artifacts['count'], 3);
-      expect(artifacts['kinds'], {'download': 1, 'recovery': 1, 'check': 1});
-      expect(artifacts['bytes'], 80);
-      expect(
-        artifactSummary(await project('$dir/x.txt')),
-        'Local staging files: recovery 1, download 1, check 1 (80 bytes)',
-      );
-      expect(jsonEncode(artifacts['files']), contains('"kind":"recovery"'));
+      // Spec #62: the replaced version keeps no copy (no preserved copy, no
+      // download alias) and the check copy goes once used. The new
+      // download's name, where installs link, is the root file itself.
+      expect(artifacts['count'], 0);
+      expect(artifacts['bytes'], 0);
+      expect(artifactSummary(await project('$dir/x.txt')), isNull);
+      expect(staged(''), hasLength(tree.native.hardLinks ? 1 : 0));
     },
   );
 
+  test('spec #62: a deletion leaves no copy, whatever its version proof '
+      '(single, bulk, edited, held open, deleted elsewhere)', () async {
+    final names = ['b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt'];
+    for (final name in names) {
+      await uploaded(name, 'uploaded $name');
+    }
+    // Unknown version hash, an edit after the last sync, a file held open.
+    store.entries['$dir/c.txt']!
+      ..remoteHash = null
+      ..remoteHashEtag = null;
+    store.save();
+    local('d.txt').writeAsStringSync('edited here', flush: true);
+    final held = local('e.txt').openSync(mode: FileMode.append);
+    try {
+      engine.requestDelete('$dir/b.txt');
+      engine.requestDelete('$dir/c.txt');
+      engine.requestDelete('$dir/d.txt');
+      engine.requestDelete('$dir/e.txt');
+      cloud.remove('$dir/f.txt');
+      await engine.tick();
+      await engine.tick();
+    } finally {
+      held.closeSync();
+    }
+    for (final name in names) {
+      expect(store.entries.containsKey('$dir/$name'), isFalse, reason: name);
+      expect(retained('$dir/$name'), isEmpty, reason: name);
+      expect(records('$dir/$name'), isEmpty, reason: name);
+      expect(local(name).existsSync(), isFalse, reason: name);
+    }
+    expect(staged(''), isEmpty);
+    expect(engine.message, 'Reconciled.');
+  });
+
   group('review fixes', () {
-    test(
-      '1: folder Delete Everywhere releases identical descendant copies',
-      () async {
-        await boot(_FolderCloud());
-        tree.ensureDirectory('$dir/sub');
-        await engine.tick();
-        File('${tree.root.path}/$dir/sub/k.txt').writeAsStringSync('k' * 30);
-        await engine.tick();
-        expect(cloud.files.containsKey('$dir/sub/k.txt'), isTrue);
-        engine.requestDelete('$dir/sub');
-        await engine.tick();
-        await engine.tick();
-        expect(cloud.files.containsKey('$dir/sub/k.txt'), isFalse);
-        expect(Directory('${tree.root.path}/$dir/sub').existsSync(), isFalse);
-        final child = store.entries['$dir/sub/k.txt']!;
-        expect(child.status, 'deleted remotely');
-        expect(child.preservedCopies, isEmpty);
-        expect(retained('$dir/sub/k.txt'), isEmpty);
-        expect(staged('preserved-'), isEmpty);
-        final projection = await project('$dir/sub/k.txt');
-        expect(hasQueuedWork(projection), isFalse);
-        expect(visibleInLibrary(projection), isFalse);
-        expect((await rows()).where((r) => r.attention), isEmpty);
-        expect(engine.message, 'Reconciled.');
-      },
-    );
 
-    test(
-      '1: a deletion made on another device releases an identical copy',
-      () async {
-        await uploaded('r.txt', 'r' * 30);
-        cloud.remove('$dir/r.txt');
-        await engine.tick();
-        expect(local('r.txt').existsSync(), isFalse);
-        final entry = store.entries['$dir/r.txt']!;
-        expect(entry.status, 'deleted remotely');
-        expect(retained('$dir/r.txt'), isEmpty);
-        expect(records('$dir/r.txt'), isEmpty);
-        expect(staged('preserved-'), isEmpty);
-        expect(visibleInLibrary(await project('$dir/r.txt')), isFalse);
-        expect(engine.message, 'Reconciled.');
-      },
-    );
 
-    test('1: a file updated from another device, then deleted there, releases its deleted-version copy', () async {
-      await uploaded('u.txt', 'ours v1');
-      cloud.put('$dir/u.txt', 'their v2');
-      await engine.tick();
-      expect(local('u.txt').readAsStringSync(), 'their v2');
-      cloud.remove('$dir/u.txt');
-      await engine.tick();
-      final contents = tree.staging
-          .listSync()
-          .whereType<File>()
-          .map((f) => f.readAsStringSync())
-          .toList();
-      // The deleted version's bytes (v2: copy and hard-linked download-*)
-      // are released; the replacement copy of v1 differs from the deleted
-      // version and is retained as a recovery copy.
-      expect(contents, isNot(contains('their v2')));
-      final kept = retained('$dir/u.txt').single;
-      expect(File(kept.staged!).readAsStringSync(), 'ours v1');
-      expect(kept.data['deletion'], isNull);
-      final projection = await project('$dir/u.txt');
-      expect(fileBadge(projection), 'Recovery copy');
-      expect(hasQueuedWork(projection), isFalse);
-    });
 
-    test('1: a file updated from another device, then Delete Everywhere here, releases the deleted version', () async {
-      cloud.put('$dir/x.txt', 'x' * 40);
-      await engine.tick();
-      cloud.put('$dir/x.txt', 'y' * 50);
-      await engine.tick();
-      engine.requestDelete('$dir/x.txt');
-      await engine.tick();
-      expect(cloud.files.containsKey('$dir/x.txt'), isFalse);
-      final names = staged('');
-      expect(
-        names.map((n) => File(p.join(tree.staging.path, n)).readAsStringSync()),
-        isNot(contains('y' * 50)),
-      );
-      final deletion = retained('$dir/x.txt')
-          .where((o) => o.data['deletion'] == true);
-      expect(deletion, isEmpty);
-      // Only the replacement copy of the superseded version remains.
-      expect(
-        File(retained('$dir/x.txt').single.staged!).readAsStringSync(),
-        'x' * 40,
-      );
-    });
 
-    test(
-      '2: a remote file already gone before our delete keeps its copy',
-      () async {
-        await uploaded('o.txt', 'our v1');
-        engine.requestDelete('$dir/o.txt');
-        cloud.put('$dir/o.txt', 'other device v2');
-        cloud.remove('$dir/o.txt');
-        await engine.tick();
-        await engine.tick();
-        expect(cloud.deletes, 0);
-        final copy = retained('$dir/o.txt').single;
-        expect(copy.data['deletedVersion'], isNull);
-        expect(copy.data['deletedVersionHash'], isNull);
-        expect(File(copy.staged!).readAsStringSync(), 'our v1');
-        final projection = await project('$dir/o.txt');
-        expect(projection['status'], 'deleted');
-        expect(fileBadge(projection), 'Recovery copy');
-        expect(engine.message, 'Reconciled.');
-      },
-    );
 
-    test('2: descendants of a folder already gone before our delete keep their copies', () async {
-      await boot(_FolderCloud());
-      tree.ensureDirectory('$dir/sub');
-      await engine.tick();
-      File('${tree.root.path}/$dir/sub/k.txt').writeAsStringSync('k' * 30);
-      await engine.tick();
-      engine.requestDelete('$dir/sub');
-      await cloud.deleteFolder('$dir/sub', versions: const {});
-      await engine.tick();
-      final copy = retained('$dir/sub/k.txt').single;
-      expect(copy.data['deletion'], isTrue);
-      expect(copy.data['deletedVersionHash'], isNull);
-      await engine.tick();
-      expect(File(copy.staged!).readAsStringSync(), 'k' * 30);
-      expect(fileBadge(await project('$dir/sub/k.txt')), 'Recovery copy');
-      // The unobserved-deletion marker is dropped once nothing can use it.
-      expect(store.setting('unknownDeletedFoldersV1'), isNull);
-    });
 
     test(
       '3: a version read back separately is never release evidence',
@@ -624,40 +276,15 @@ void main() {
         final snapshot = records('$dir/h.txt', 'upload').single;
         expect(snapshot.data['versionReadBack'], isTrue);
         expect(File(snapshot.staged!).readAsStringSync(), 'ours');
+        // Deleted, it leaves nothing, proof or not (spec #62).
         engine.requestDelete('$dir/h.txt');
         await engine.tick();
-        final copy = retained('$dir/h.txt').single;
-        expect(copy.data['deletedVersionHash'], isNull);
-        expect(File(copy.staged!).readAsStringSync(), 'ours');
-        expect(fileBadge(await project('$dir/h.txt')), 'Recovery copy');
+        expect(retained('$dir/h.txt'), isEmpty);
+        expect(records('$dir/h.txt'), isEmpty);
+        expect(store.entries.containsKey('$dir/h.txt'), isFalse);
       },
     );
 
-    test('4: a stale release intent is cleared when the copy changed after a crash', () async {
-      await uploaded('b.txt', 'uploaded version');
-      engine.releases.barrier = (point, record, fd) {
-        if (point == 'before-unlink' && record.data['role'] == 'preserved') {
-          throw StateError('simulated crash');
-        }
-      };
-      engine.requestDelete('$dir/b.txt');
-      await expectLater(engine.tick(), throwsStateError);
-      restart();
-      final copy = retained('$dir/b.txt').single;
-      Operation record() =>
-          engine.artifacts.records.singleWhere((o) => o.staged == copy.staged);
-      expect(record().data['releasing'], isNotNull);
-      final handle = File(copy.staged!).openSync(mode: FileMode.writeOnly);
-      handle.writeStringSync('changed after crash');
-      handle.truncateSync('changed after crash'.length);
-      handle.closeSync();
-      await engine.tick();
-      await engine.tick();
-      expect(File(copy.staged!).readAsStringSync(), 'changed after crash');
-      expect(retained('$dir/b.txt'), hasLength(1));
-      expect(record().data.containsKey('releasing'), isFalse);
-      expect(fileBadge(await project('$dir/b.txt')), 'Recovery copy');
-    });
 
     for (final known in [true, false]) {
       test(
@@ -671,9 +298,11 @@ void main() {
           // acknowledgeDelete's preserve, interrupted after the rename and
           // before the record was completed or the retained op written.
           final op = engine.intent(path, 'preserve', etag: entry.etag);
-          op.data.addAll(
-            engine.deletionFacts(entry, known ? entry.etag : null),
-          );
+          if (!known) {
+            entry
+              ..remoteHash = null
+              ..remoteHashEtag = null;
+          }
           final target = engine.artifacts.reserve(
             path,
             'preserved',
@@ -690,22 +319,12 @@ void main() {
           );
           restart();
           await engine.tick();
-          expect(store.entries[path]!.status, 'deleted');
+          // Deleted means gone (spec #62), known version or not.
+          expect(store.entries.containsKey(path), isFalse);
           expect(engine.message, 'Reconciled.');
-          if (known) {
-            expect(retained(path), isEmpty);
-            expect(records(path), isEmpty);
-            expect(staged('preserved-'), isEmpty);
-          } else {
-            final copy = retained(path).single;
-            expect(File(copy.staged!).readAsStringSync(), 'uploaded version');
-            final record = records(path, 'preserved').single;
-            expect(record.phase, 'complete');
-            expect(record.data['identity'], isNotNull);
-            await engine.tick();
-            expect(engine.message, 'Reconciled.');
-            expect(retained(path), hasLength(1));
-          }
+          expect(retained(path), isEmpty);
+          expect(records(path), isEmpty);
+          expect(staged('preserved-'), isEmpty);
         },
       );
     }
@@ -731,7 +350,7 @@ void main() {
         final interrupted = Manifest(Directory('$path/profile'));
         try {
           final copy = interrupted.operations.values.singleWhere(
-            (o) => o.kind == 'artifact' && o.data['role'] == 'preserved',
+            (o) => o.kind == 'artifact' && o.data['role'] == 'upload',
           );
           // Verified intent is durable before unlink; the record survives it.
           expect(copy.data['releasing'], isNotNull);
@@ -752,9 +371,9 @@ void main() {
         );
         final result =
             jsonDecode(File('$path/result.json').readAsStringSync()) as Map;
-        expect(result['status'], 'deleted');
-        expect(result['remote_present'], isFalse);
-        expect(result['root_present'], isFalse);
+        expect(result['status'], 'current local');
+        expect(result['remote_present'], isTrue);
+        expect(result['root_present'], isTrue);
         expect(result['staged'], isEmpty);
         expect(result['unrecorded'], isEmpty);
         expect(result['records'], isEmpty);

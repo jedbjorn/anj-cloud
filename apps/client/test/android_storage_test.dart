@@ -8,11 +8,13 @@
 //
 // F2: with event-driven hashing (Android adapters) a paused observation never
 // reads file content.
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:anj_cloud/core/local/root_tree.dart';
 import 'package:anj_cloud/core/state/manifest.dart';
 import 'package:anj_cloud/core/state/model.dart';
+import 'package:anj_cloud/core/sync/sync_cleanup.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/platform/android/android_change_watchers.dart';
 import 'package:anj_cloud/platform/android/android_root_fs.dart';
@@ -75,9 +77,9 @@ void main() {
       }
       expect(File('${tree.root.path}/Music/t0.bin').existsSync(), isFalse);
       expect(stagingOnly(engine), 0);
-      // Updated there, then deleted there: the replaced local version stays
-      // as a recovery copy by design (with its check snapshot), but nothing
-      // of the deleted version does (the review's 'their v2' case).
+      // Updated there, then deleted there: nothing of either version stays
+      // (spec #62: a replacement keeps no copy, a deletion takes its row's
+      // private names).
       cloud.put('Music/t1.bin', 'their v2');
       await engine.tick();
       cloud.remove('Music/t1.bin');
@@ -89,10 +91,7 @@ void main() {
           f.readAsStringSync(),
       ];
       expect(kept, isNot(contains('their v2')));
-      if (!fs.hardLinks) {
-        // Android: only those two copies of version 1, nothing else.
-        expect(stagingOnly(engine), 2 * size);
-      }
+      expect(stagingOnly(engine), 0);
       expect(engine.message, 'Reconciled.');
     } finally {
       engine.close();
@@ -168,6 +167,9 @@ void main() {
           .identity
       ..['directoryIdentity'] = fs.identity(tree.stageFd);
     store.save();
+    // A profile already past spec #62's one-time purge (which would take
+    // these rowless records as orphans): only the install recovery runs.
+    store.setSetting(SyncCleanup.purgeKey, jsonEncode({'step': 'done'}));
     final engine = SyncEngine(store, tree, FakeCloud());
     try {
       expect(store.operations.containsKey(moved.id), isFalse);

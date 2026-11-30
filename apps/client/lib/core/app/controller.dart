@@ -725,10 +725,13 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
         phoneFolderLayout = null;
       }
     }
+    // This device's name in conflict copies' names (spec #62).
+    final label = await _deviceLabel();
     _worker = await Isolate.spawn(
       workerEntry,
       <String, Object?>{
         'output': _output!.sendPort,
+        'deviceLabel': label,
         'profile': profile.path,
         'privateKey': key,
         'nativeLibrary': nativeLibrary,

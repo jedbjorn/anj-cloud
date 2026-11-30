@@ -37,7 +37,6 @@ import '../test/upload_limit_test.dart' as upload_limit;
 /// Shared engine suites that need host processes; the VM host runs them (check.sh).
 const hostOnly = [
   'staging_release_test (crash fixtures via dart run)',
-  'recover_dismiss_test (crash fixtures via dart run)',
   'eviction_test (crash fixtures via dart run)',
   'edit_completion_test (crash fixtures via dart run)',
   'local_watch_test (python and ln helpers)',

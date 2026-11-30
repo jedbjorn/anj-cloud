@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
-import 'library_view.dart';
 import '../core/state/model.dart';
 import '../core/gateway/sharing.dart';
 
@@ -36,7 +35,7 @@ const privateFolders = {'Documents', 'Music', 'Videos'};
       path.isEmpty ||
       inSharedFolder(path) ||
       entry['inIncomingShare'] == true ||
-      terminalDeletionStatuses.contains(entry['status']) ||
+      terminalStatuses.contains(entry['status']) ||
       (privateFolders.contains(path) && entry['sharedOut'] != true)) {
     return (offered: false, disabledReason: null);
   }
