@@ -16,6 +16,7 @@ from aiohttp import BasicAuth, ClientTimeout, web
 from defusedxml import ElementTree as SafeET
 
 from . import name_rule
+from .observe import iso
 from .protocol import (MAX_XML, UPLOAD_LIMIT, UPLOAD_LIMIT_HEADER, UPLOAD_LIMIT_MAX, UPLOAD_LIMIT_MIN, UPLOAD_LIMIT_PREVIOUS, Rejection,
                        backend_root, size_label, gateway_reference, rewrite_multistatus)
 
@@ -156,15 +157,26 @@ class Mutations:
         if registry.setting(self.RAISED_SETTING) is not None:
             return stored
         if stored == str(UPLOAD_LIMIT_PREVIOUS):
-            if UPLOAD_LIMIT + STAGING_FLOOR <= self.capacity:
+            raised = UPLOAD_LIMIT + STAGING_FLOOR <= self.capacity
+            if raised:
                 registry.set_setting(self.LIMIT_SETTING, UPLOAD_LIMIT)
-                log.info("Upload limit raised from %s to %s (decision #210)", size_label(UPLOAD_LIMIT_PREVIOUS), size_label(UPLOAD_LIMIT))
                 stored = str(UPLOAD_LIMIT)
-            else:
-                log.warning("Upload limit stays %s: the staging budget (%s) cannot hold a %s upload",
-                            size_label(UPLOAD_LIMIT_PREVIOUS), size_label(self.capacity), size_label(UPLOAD_LIMIT))
+            self.note({"event": "upload-limit-raised" if raised else "upload-limit-kept", "from_bytes": UPLOAD_LIMIT_PREVIOUS,
+                       "to_bytes": UPLOAD_LIMIT if raised else UPLOAD_LIMIT_PREVIOUS, "staging_bytes": self.capacity})
         registry.set_setting(self.RAISED_SETTING, 1)
         return stored
+
+    def note(self, record):
+        """One line in the gateway's log: an event line on its stdout (journald in production, where
+        Python logging is disabled), else a log record for a gateway built without events."""
+        events = getattr(self.gateway, "events", None)
+        if events is not None:
+            events.emit({"time": iso(events.clock()), **record})
+        elif record["event"] == "upload-limit-raised":
+            log.info("Upload limit raised from %s to %s (decision #210)", size_label(record["from_bytes"]), size_label(record["to_bytes"]))
+        else:
+            log.warning("Upload limit stays %s: the staging budget (%s) cannot hold a %s upload",
+                        size_label(record["from_bytes"]), size_label(record["staging_bytes"]), size_label(UPLOAD_LIMIT))
 
     def set_limit(self, value):
         """Apply and persist a new per-request upload limit (spec #27).

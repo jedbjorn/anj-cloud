@@ -389,6 +389,16 @@ class StartupTests(unittest.TestCase):
         with self.assertNoLogs("services.access.mutations", logging.INFO):
             self.assertEqual(64 * MIB, self.start().limit)
 
+    def test_the_raise_is_one_event_line_on_the_gateway_log(self):
+        records = []
+        self.gateway.events = SimpleNamespace(emit=records.append, clock=lambda: 0)
+        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.assertEqual(250 * MIB, self.start().limit)
+        self.assertEqual([{"time": "1970-01-01T00:00:00.000Z", "event": "upload-limit-raised", "from_bytes": 64 * MIB,
+                           "to_bytes": 250 * MIB, "staging_bytes": 600 * MIB}], records)
+        self.start()
+        self.assertEqual(1, len(records), "once")
+
     def test_any_other_saved_limit_stays(self):
         self.registry.set_setting(Mutations.LIMIT_SETTING, 32 * MIB)
         with self.assertNoLogs("services.access.mutations", logging.INFO):
