@@ -90,7 +90,7 @@
         "NEXTCLOUD_TRUSTED_DOMAINS": "${ANJ_TRUSTED_DOMAINS:-localhost 127.0.0.1 nextcloud}",
         "REDIS_HOST": "redis",
         "PHP_MEMORY_LIMIT": "256M",
-        "PHP_UPLOAD_LIMIT": "64M",
+        "PHP_UPLOAD_LIMIT": "256M",
         "APACHE_BODY_LIMIT": "8590983168"
       },
       "secrets": [
@@ -179,8 +179,8 @@
       "environment": {
         "ANJ_ORIGIN": "https://127.0.0.1:${SC_DEV_PORT:-8834}",
         "ANJ_DEV_STREAM_DELAY": "${ANJ_DEV_STREAM_DELAY:-0}",
-        "ANJ_MAX_TRANSFER_BYTES": "${ANJ_MAX_TRANSFER_BYTES:-67108864}",
-        "ANJ_STAGING_BYTES": "${ANJ_STAGING_BYTES:-134217728}",
+        "ANJ_MAX_TRANSFER_BYTES": "${ANJ_MAX_TRANSFER_BYTES:-262144000}",
+        "ANJ_STAGING_BYTES": "${ANJ_STAGING_BYTES:-629145600}",
         "ANJ_FETCH_SPOOL": "/var/lib/anj-fetch"
       },
       "volumes": [

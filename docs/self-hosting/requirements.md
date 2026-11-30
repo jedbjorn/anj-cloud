@@ -38,7 +38,9 @@ are saved into Nextcloud. At its peak an item takes **twice its size** on the da
 audio are merged (both parts and the merged file), and again while it is saved (the staged file and its
 copy in Nextcloud), so an item at the 8 GiB limit needs up to 16 GiB free for a while; once saved it takes
 its size once. The gateway refuses new downloads, and stops a running one, while the data disk has under
-10% free. The staging volume is not backed up.
+10% free. The staging volume is not backed up. Device uploads (at most 250 MiB per file) are also staged
+on the data disk before they are saved into Nextcloud: up to 600 MiB at once, and each upload needs its size
+plus 32 MiB free.
 
 For this initial path, attach only the OS disk and the one intended data disk. Extra unused disks make
 automatic selection ambiguous. A new virtual disk is the simplest choice for a VM.

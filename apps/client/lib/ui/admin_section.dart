@@ -1243,7 +1243,7 @@ class _SettingsViewState extends _LoadingState<SettingsView> {
 
   Future<void> _save() async {
     final value = int.tryParse(_mib.text.trim());
-    final max = data?['max_mib'] as int? ?? 64;
+    final max = data?['max_mib'] as int? ?? 250;
     if (value == null || value < 1 || value > max) {
       setState(
         () => _invalid = value != null && value > max
@@ -1266,7 +1266,7 @@ class _SettingsViewState extends _LoadingState<SettingsView> {
       controller: _mib,
       keyboardType: TextInputType.number,
       decoration: InputDecoration(
-        labelText: 'Upload limit (MiB, 1–${data?['max_mib'] ?? 64})',
+        labelText: 'Upload limit (MiB, 1–${data?['max_mib'] ?? 250})',
         errorText: _invalid,
       ),
       onSubmitted: (_) => _save(),

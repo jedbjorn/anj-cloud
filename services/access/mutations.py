@@ -12,12 +12,13 @@ import shutil
 import tempfile
 from urllib.parse import unquote, urlsplit
 
-from aiohttp import BasicAuth, web
+from aiohttp import BasicAuth, ClientTimeout, web
 from defusedxml import ElementTree as SafeET
 
 from . import name_rule
-from .protocol import (MAX_XML, UPLOAD_LIMIT, UPLOAD_LIMIT_HEADER, UPLOAD_LIMIT_MAX, UPLOAD_LIMIT_MIN, Rejection, backend_root,
-                       size_label, gateway_reference, rewrite_multistatus)
+from .observe import iso
+from .protocol import (MAX_XML, UPLOAD_LIMIT, UPLOAD_LIMIT_HEADER, UPLOAD_LIMIT_MAX, UPLOAD_LIMIT_MIN, UPLOAD_LIMIT_PREVIOUS, Rejection,
+                       backend_root, size_label, gateway_reference, rewrite_multistatus)
 
 CONCRETE_ETAG = re.compile(r'"[^"\r\n]{1,256}"\Z')
 # Nextcloud's OC-FileId: the zero-padded numeric file ID followed by the instance ID.
@@ -32,6 +33,17 @@ SIBLINGS_PROPFIND = b'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:pr
 # one-second resolution, is unchanged. An overwrite therefore waits until the backend's clock has
 # left that second; the margin covers a filesystem clock that trails the backend's by a few ticks.
 SETTLE_MARGIN = 0.05
+# Upload staging (spec #61 Upload Without Blocking). Each upload in progress reserves its declared
+# length plus this floor against ANJ_STAGING_BYTES; the data disk must also keep this much free
+# beyond the upload. The default budget holds two uploads at the 250 MiB limit with headroom.
+STAGING_FLOOR = 32 * 1024 * 1024
+STAGING_DEFAULT = 600 * 1024 * 1024
+# A full budget answers 503 with this Retry-After (seconds); clients treat 503 as retryable.
+STAGING_RETRY_AFTER = 30
+# Sending a staged upload to the backend: Nextcloud answers only after it has written the whole
+# file, so the read timeout covers that write at the limit on a slow disk (as the fetch import).
+BACKEND_UPLOAD_TIMEOUT = ClientTimeout(total=None, sock_connect=10, sock_read=300)
+MIB = 1024 * 1024
 log = logging.getLogger(__name__)
 
 
@@ -113,19 +125,91 @@ class Mutations:
         self.sleep = asyncio.sleep
         # A limit set at runtime by the owner console (spec #27) is persisted in the registry and
         # wins over the startup environment, which stays the default until one is set.
-        stored = gateway.registry.setting(self.LIMIT_SETTING)
+        self.capacity = int(os.environ.get("ANJ_STAGING_BYTES", STAGING_DEFAULT))
+        # Only a budget that cannot hold even the smallest limit refuses to start: every budget the
+        # previous gateway started with holds at least that (review finding 1).
+        if self.capacity < UPLOAD_LIMIT_MIN + STAGING_FLOOR:
+            raise ValueError("ANJ_STAGING_BYTES must be at least %d (1 MiB uploads plus the 32 MiB staging floor)"
+                             % (UPLOAD_LIMIT_MIN + STAGING_FLOOR))
+        stored = self.raise_previous_limit(self.saved_limit())
         self.limit = int(stored) if stored is not None else int(os.environ.get("ANJ_MAX_TRANSFER_BYTES", UPLOAD_LIMIT))
-        self.capacity = int(os.environ.get("ANJ_STAGING_BYTES", 128 * 1024 * 1024))
-        if self.limit <= 0 or self.capacity < self.limit:
+        if self.limit <= 0:
             raise ValueError("Invalid development staging budget")
+        if self.limit + STAGING_FLOOR > self.capacity:
+            # A budget too small for one upload at this limit: serve the largest limit it holds, and
+            # leave the owner's saved value as it is (one line per start).
+            applied = self.capacity - STAGING_FLOOR
+            self.note({"event": "upload-limit-capped", "saved_bytes": self.limit, "applied_bytes": applied, "staging_bytes": self.capacity})
+            self.limit = applied
+        # Bytes reserved by uploads in progress (declared length plus STAGING_FLOOR each), and how
+        # many of them are still receiving their body outside the lock.
+        self.reserved = 0
+        self.receiving = 0
         self.directory = gateway.registry.directory / "uploads"
         self.directory.mkdir(mode=0o700, exist_ok=True)
         self.directory.chmod(0o700)
         # Staging files were never committed authority; an in-flight backend fence survives restart.
+        # Nothing is in progress yet, so every staging file found here is a leftover.
         for path in self.directory.glob("stage-*"):
             path.unlink()
 
-    LIMIT_SETTING = "upload_limit_bytes"
+    # This version's saved limit (up to 250 MiB). The previous gateway reads PREVIOUS_LIMIT_SETTING
+    # and refuses to start when it exceeds its budget, so that key only ever holds a value it accepts:
+    # the limit, at most UPLOAD_LIMIT_PREVIOUS (review finding 2, rollback).
+    LIMIT_SETTING = "upload_limit_v2_bytes"
+    PREVIOUS_LIMIT_SETTING = "upload_limit_bytes"
+    # Set once the one-time raise of the previous 64 MiB limit has been considered (decision #210).
+    RAISED_SETTING = "upload_limit_raised_250"
+
+    def saved_limit(self):
+        """The owner's saved limit as a string, or None. This version's key wins while the previous
+        gateway's key still holds the value written beside it; if the previous gateway changed its
+        key after a rollback, that later choice wins."""
+        registry = self.gateway.registry
+        current, previous = registry.setting(self.LIMIT_SETTING), registry.setting(self.PREVIOUS_LIMIT_SETTING)
+        if current is not None and previous == str(min(int(current), UPLOAD_LIMIT_PREVIOUS)):
+            return current
+        return previous
+
+    def save_limit(self, value):
+        registry = self.gateway.registry
+        registry.set_setting(self.LIMIT_SETTING, value)
+        registry.set_setting(self.PREVIOUS_LIMIT_SETTING, min(value, UPLOAD_LIMIT_PREVIOUS))
+
+    def raise_previous_limit(self, stored):
+        """The saved limit after the one-time upgrade (spec #61 Limit and Configuration 3).
+
+        A saved limit of exactly the old 64 MiB maximum and default becomes UPLOAD_LIMIT, with one
+        log line; any other saved value is the owner's choice and stays. The check runs once per
+        registry, so an owner who chooses 64 MiB afterwards keeps it across restarts.
+        """
+        registry = self.gateway.registry
+        if registry.setting(self.RAISED_SETTING) is not None:
+            return stored
+        if stored == str(UPLOAD_LIMIT_PREVIOUS):
+            raised = UPLOAD_LIMIT + STAGING_FLOOR <= self.capacity
+            if raised:
+                self.save_limit(UPLOAD_LIMIT)
+                stored = str(UPLOAD_LIMIT)
+            self.note({"event": "upload-limit-raised" if raised else "upload-limit-kept", "from_bytes": UPLOAD_LIMIT_PREVIOUS,
+                       "to_bytes": UPLOAD_LIMIT if raised else UPLOAD_LIMIT_PREVIOUS, "staging_bytes": self.capacity})
+        registry.set_setting(self.RAISED_SETTING, 1)
+        return stored
+
+    def note(self, record):
+        """One line in the gateway's log: an event line on its stdout (journald in production, where
+        Python logging is disabled), else a log record for a gateway built without events."""
+        events = getattr(self.gateway, "events", None)
+        if events is not None:
+            events.emit({"time": iso(events.clock()), **record})
+        elif record["event"] == "upload-limit-raised":
+            log.info("Upload limit raised from %s to %s (decision #210)", size_label(record["from_bytes"]), size_label(record["to_bytes"]))
+        elif record["event"] == "upload-limit-capped":
+            log.warning("Upload limit %s applied: the staging budget (%s) cannot hold a %s upload",
+                        size_label(record["applied_bytes"]), size_label(record["staging_bytes"]), size_label(record["saved_bytes"]))
+        else:
+            log.warning("Upload limit stays %s: the staging budget (%s) cannot hold a %s upload",
+                        size_label(record["from_bytes"]), size_label(record["staging_bytes"]), size_label(UPLOAD_LIMIT))
 
     def set_limit(self, value):
         """Apply and persist a new per-request upload limit (spec #27).
@@ -134,12 +218,12 @@ class Mutations:
         start afterwards, and every DAV response's advertised limit, use the new one at once.
         """
         if type(value) is not int or value < UPLOAD_LIMIT_MIN:
-            raise Rejection("Upload limit must be a whole number of bytes from 1 MiB to 64 MiB")
+            raise Rejection("Upload limit must be a whole number of bytes from %d MiB to %d MiB" % (UPLOAD_LIMIT_MIN // MIB, UPLOAD_LIMIT_MAX // MIB))
         if value > UPLOAD_LIMIT_MAX:
-            raise Rejection("Above 64 MiB needs large-transfer support (Feature #6)")
-        if value > self.capacity:
+            raise Rejection("Above %d MiB needs chunked uploads (Feature #6)" % (UPLOAD_LIMIT_MAX // MIB))
+        if value + STAGING_FLOOR > self.capacity:
             raise Rejection("Upload limit exceeds the staging budget")
-        self.gateway.registry.set_setting(self.LIMIT_SETTING, value)
+        self.save_limit(value)
         self.limit = value
         return value
 
@@ -151,6 +235,67 @@ class Mutations:
             max_size=limit, actual_size=length, content_type="application/json",
             headers={UPLOAD_LIMIT_HEADER: str(limit), "Connection": "close"},
             text=json.dumps({"error": "transfer_limit", "message": message, "actual_bytes": length, "max_bytes": limit}))
+
+    def reserve(self, length):
+        """Admit an upload of `length` bytes against the staging budget, before its body is read.
+
+        Synchronous: no other upload can be admitted between the budget check, the disk check and
+        the reservation. The caller must release the returned amount on every exit path.
+        """
+        amount = length + STAGING_FLOOR
+        if self.reserved + amount > self.capacity:
+            raise web.HTTPServiceUnavailable(text="Upload staging is busy; retry later",
+                                             headers={"Retry-After": str(STAGING_RETRY_AFTER)})
+        if shutil.disk_usage(self.directory).free < amount:
+            raise web.HTTPInsufficientStorage(text="Development staging capacity unavailable")
+        self.reserved += amount
+        return amount
+
+    def release(self, amount):
+        self.reserved -= amount
+
+    async def receive(self, request, device, length):
+        """Stream the body to a private staging file without the write lock (spec #61 Receive).
+
+        Returns the file positioned at its start; the caller closes it. Any failure, including a
+        disconnect, a length mismatch or cancellation, closes (and so deletes) the file first.
+        """
+        gateway = self.gateway
+        staged = tempfile.TemporaryFile(prefix="stage-", dir=self.directory)
+        self.receiving += 1
+        try:
+            if length:
+                try:
+                    os.posix_fallocate(staged.fileno(), 0, length)
+                except OSError:
+                    raise web.HTTPInsufficientStorage(text="Cannot reserve development upload staging") from None
+            size = 0
+            async for chunk in request.content.iter_chunked(16384):
+                gateway.registry.admit(device["fingerprint"], device["certificate_id"])
+                size += len(chunk)
+                if size > length:
+                    raise web.HTTPBadRequest(text="Upload exceeded declared length")
+                if gateway.throttle:
+                    await asyncio.sleep(gateway.throttle)
+                staged.write(chunk)
+            if size != length:
+                raise web.HTTPBadRequest(text="Upload was incomplete")
+            staged.seek(0)
+            return staged
+        except BaseException:
+            staged.close()
+            raise
+        finally:
+            self.receiving -= 1
+
+    def ready_to_stage(self):
+        """Admission of an upload's body (review finding 3). A `dispatched` fence while the write lock
+        is held is a commit in flight, cleared when its backend answers: the upload stages its body
+        and waits its turn, as writes did before (its commit re-checks `ready`). Without a holder the
+        fence is an interrupted commit, and maintenance is maintenance: both still refuse."""
+        if self.lock.locked() and self.gateway.registry.fence_state() == "dispatched":
+            return
+        self.ready()
 
     def ready(self):
         if not self.gateway.registry.mutation_ready():
@@ -276,40 +421,27 @@ class Mutations:
         is a MOVE's encoded relative target."""
         gateway = self.gateway
         limit = self.limit if limit is None else limit
-        staged = None
-        async with self.lock:
-            self.ready()
-            gateway.registry.admit(device["fingerprint"], device["certificate_id"])
-            try:
-                if request.method == "PUT":
-                    # The gateway refuses a missing or oversized length before queueing
-                    # (Gateway.dav); this repeats the check for any other caller.
-                    length = request.content_length
-                    if length is None:
-                        raise web.HTTPLengthRequired(text="Declare upload Content-Length")
-                    if length > limit:
-                        raise self.too_large(length, limit)
-                    if shutil.disk_usage(self.directory).free < length + 32 * 1024 * 1024 or length > self.capacity:
-                        raise web.HTTPInsufficientStorage(text="Development staging capacity unavailable")
-                    staged = tempfile.TemporaryFile(prefix="stage-", dir=self.directory)
-                    if length:
-                        try:
-                            os.posix_fallocate(staged.fileno(), 0, length)
-                        except OSError:
-                            raise web.HTTPInsufficientStorage(text="Cannot reserve development upload staging") from None
-                    size = 0
-                    async for chunk in request.content.iter_chunked(16384):
-                        gateway.registry.admit(device["fingerprint"], device["certificate_id"])
-                        size += len(chunk)
-                        if size > length:
-                            raise web.HTTPBadRequest(text="Upload exceeded declared length")
-                        if gateway.throttle:
-                            await asyncio.sleep(gateway.throttle)
-                        staged.write(chunk)
-                    if size != length:
-                        raise web.HTTPBadRequest(text="Upload was incomplete")
-                    staged.seek(0)
-                elif request.can_read_body and await request.read():
+        staged, reservation = None, 0
+        try:
+            if request.method == "PUT":
+                # Admit and receive (spec #61): the body arrives without the write lock, so a long
+                # upload never holds another device's writes. Nothing it does is visible until the
+                # commit below, which takes the lock for the checks and the send to the backend.
+                self.ready_to_stage()
+                gateway.registry.admit(device["fingerprint"], device["certificate_id"])
+                # The gateway refuses a missing or oversized length before queueing
+                # (Gateway.dav); this repeats the check for any other caller.
+                length = request.content_length
+                if length is None:
+                    raise web.HTTPLengthRequired(text="Declare upload Content-Length")
+                if length > limit:
+                    raise self.too_large(length, limit)
+                reservation = self.reserve(length)
+                staged = await self.receive(request, device, length)
+            async with self.lock:
+                self.ready()
+                gateway.registry.admit(device["fingerprint"], device["certificate_id"])
+                if request.method != "PUT" and request.can_read_body and await request.read():
                     raise web.HTTPBadRequest(text="This mutation does not accept a body")
                 gateway.registry.admit(device["fingerprint"], device["certificate_id"])
                 current = await self.compare(request, device, relative, headers)
@@ -348,8 +480,10 @@ class Mutations:
                 # No cancellation propagation from the request handler after this boundary. Timeout,
                 # service crash or unknown result leaves the durable fence closed for operator recovery.
                 url = gateway.backend + backend_root(device["uid"]) + relative
+                timeout = {"timeout": BACKEND_UPLOAD_TIMEOUT} if staged is not None else {}
                 async with gateway.session.request(request.method, url, data=staged, headers=headers,
-                                                    auth=BasicAuth(device["uid"], device["token"]), allow_redirects=False) as response:
+                                                    auth=BasicAuth(device["uid"], device["token"]), allow_redirects=False,
+                                                    **timeout) as response:
                     content = await bounded_body(response)
                     status = response.status
                     outgoing = {key: value for key, value in response.headers.items()
@@ -378,9 +512,11 @@ class Mutations:
                     gateway.registry.admit(device["fingerprint"], device["certificate_id"])
                     outgoing["Cache-Control"] = "no-store"
                     return web.Response(status=status, headers=outgoing, body=content)
-            finally:
-                if staged is not None:
-                    staged.close()
+        finally:
+            if staged is not None:
+                staged.close()
+            if reservation:
+                self.release(reservation)
 
     def note_added(self, uid, header):
         """Record a new file's added time (decision #56). Never changes, delays or fails the

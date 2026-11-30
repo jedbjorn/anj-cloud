@@ -619,12 +619,21 @@ recreating the cloud folder. Unreadable or replaced roots still pause safely.
 
 ## Dev transfer limit
 
-The development gateway accepts PUT bodies up to 64 MiB (67,108,864 bytes)
-with a 128 MiB staging budget by default. An oversized upload stays pending;
-the client displays the actual and maximum byte counts and asks for a smaller
-file. Source bytes and upload intent are preserved. Chunked uploads and larger
-configured limits remain unqualified. HTTP 507 is a retryable storage/staging
-failure and never confirms synchronization or permits local release.
+The development gateway accepts PUT bodies up to 250 MiB (262,144,000 bytes)
+with a 600 MiB staging budget by default (decision #210). An oversized upload
+stays pending; the client displays the actual and maximum byte counts and asks
+for a smaller file. Source bytes and upload intent are preserved. Chunked
+uploads and larger limits remain Feature #6. HTTP 507 is a retryable
+storage/staging failure and never confirms synchronization or permits local
+release; a 503 with `Retry-After` (staging busy with other uploads) is retried.
+
+The client remembers the last limit a gateway advertised in its profile
+(setting `uploadLimit`) and uses it until a fresh response arrives, so Add files
+right after launch already knows the server's limit; 64 MiB is assumed only for
+a gateway that has never advertised one. After a PUT body is sent the client
+waits 30 s plus 1 s per 4 MiB of file size, at most 180 s, for the response
+headers (the gateway writes the whole file to Nextcloud before it answers);
+other requests wait 30 s. A timeout leaves the upload pending for a retry.
 
 ## User-owned runtime bundle
 

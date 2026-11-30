@@ -52,6 +52,16 @@ const firstSyncPropfind =
     '<oc:fileid/><oc:permissions/><oc:share-types/><oc:size/>'
     '</d:prop></d:propfind>';
 
+/// How long the response headers may take once an upload body of [size]
+/// bytes is sent (spec #61 Client 1): the gateway writes the whole file to
+/// Nextcloud before it answers. 30 s plus 1 s per started 4 MiB, at most
+/// 180 s; every other request waits 30 s.
+Duration uploadResponseTimeout(int size) {
+  const step = 4 * 1024 * 1024;
+  final seconds = 30 + (size + step - 1) ~/ step;
+  return Duration(seconds: seconds < 180 ? seconds : 180);
+}
+
 class DavCloud
     implements
         CloudApi,
@@ -68,6 +78,9 @@ class DavCloud
     this.fullWalkInterval = listingFullWalkInterval,
     this.pruneShares = true,
     this.listingCache,
+    this.uploadLimit,
+    this.onUploadLimit,
+    this.uploadTimeout = uploadResponseTimeout,
     Duration Function()? monotonic,
     DateTime Function()? wallClock,
   }) : _client = _newClient(_securityContext),
@@ -157,7 +170,14 @@ class DavCloud
     final limit = int.tryParse(
       response.headers.value(uploadLimitHeader)?.trim() ?? '',
     );
-    if (limit != null && limit > 0) uploadLimit = limit;
+    if (limit != null && limit > 0 && limit != uploadLimit) {
+      uploadLimit = limit;
+      try {
+        onUploadLimit?.call(limit);
+      } on Object {
+        /* Remembering is best effort; the next response reports it again. */
+      }
+    }
     return response;
   }
 
@@ -174,15 +194,17 @@ class DavCloud
       final req = await client.openUrl(method, url);
       req.followRedirects = false;
       headers.forEach(req.headers.set);
+      var wait = const Duration(seconds: 30);
       if (source != null) {
         req.contentLength = await source.length();
+        wait = uploadTimeout(req.contentLength);
         await req.addStream(source.openRead());
       } else if (body != null) {
         req.contentLength = body.length;
         req.add(body);
       }
       try {
-        response = await req.close().timeout(const Duration(seconds: 30));
+        response = await req.close().timeout(wait);
       } on TimeoutException {
         req.abort();
         throw timeoutFailure;
@@ -204,8 +226,17 @@ class DavCloud
   /// up front (SC-028).
   static const uploadLimitHeader = 'x-anj-upload-limit';
 
+  /// The last limit a response advertised; seeded from the profile so it is
+  /// known before the first response (spec #61 Client 2).
   @override
   int? uploadLimit;
+
+  /// Called when a response advertises a different limit, to remember it in
+  /// the profile.
+  final void Function(int limit)? onUploadLimit;
+
+  /// The response wait after an upload body of a given size (test seam).
+  final Duration Function(int size) uploadTimeout;
 
   // request() only covers failures up to the response headers. Observe
   // stream errors before the body reaches its consumer.

@@ -263,9 +263,9 @@ async def extended_proofs(stack, operator, actors, clients, folder, nonce):
     await asyncio.to_thread(operator.call, "unshare", device_id=c.identity, share_id=share["share_id"])
     print("PASS concurrent owner/recipient alias writes yield one commit and one stale-version rejection", flush=True)
 
+    # Spec #61: an upload's body arrives without the write lock and commits under it. A slow upload
+    # no longer holds other writes, and a child lands only after its folder's own commit.
     queued = folder + "/queued"
-    await c.request("MKCOL", "/dav/" + queued, headers={"If-None-Match": "*"}, expected=(201,))
-    old_folder = await c.etag(queued)
     released = asyncio.Event()
     payload = b"queue fixture" * 4096
     async def staged_input():
@@ -274,17 +274,23 @@ async def extended_proofs(stack, operator, actors, clients, folder, nonce):
         yield payload[16384:]
     upload = asyncio.create_task(c.request("PUT", "/dav/" + queued + "/child.bin", data=staged_input(),
                                           headers={"If-None-Match": "*", "Content-Length": str(len(payload))}, expected=(201,)))
-    await wait_activity(operator, lambda state: state["mutation_lock"] and state["mutations"] >= 1)
-    deletion = asyncio.create_task(a.request("DELETE", "/dav/" + queued, headers={"If-Match": old_folder}, expected=(412,)))
-    await asyncio.sleep(0.15)
-    if deletion.done():
-        raise RuntimeError("Folder deletion did not queue behind staged child upload")
+    await wait_activity(operator, lambda state: state["uploads_receiving"] >= 1 and not state["mutation_lock"])
+    started = time.monotonic()
+    await a.request("MKCOL", "/dav/" + queued, headers={"If-None-Match": "*"}, expected=(201,))
+    await a.request("PUT", "/dav/" + queued + "/other.txt", data=b"other device\n", headers={"If-None-Match": "*"}, expected=(201,))
+    await a.request("DELETE", "/dav/" + queued + "/other.txt", headers={"If-Match": await a.etag(queued + "/other.txt")}, expected=(204,))
+    old_folder = await a.etag(queued)
+    if upload.done() or time.monotonic() - started > 5:
+        raise RuntimeError("Other writes waited for a slow upload's body")
+    await c.request("GET", "/dav/" + queued + "/child.bin", expected=(404,))
     released.set()
     await upload
-    await deletion
+    await a.request("DELETE", "/dav/" + queued, headers={"If-Match": old_folder}, expected=(412,))
     if (await c.request("GET", "/dav/" + queued + "/child.bin"))[0] != payload:
-        raise RuntimeError("Queued stale folder deletion lost uploaded bytes")
-    print("PASS slow child upload holds ordering; queued stale folder deletion preserves completed child bytes", flush=True)
+        raise RuntimeError("Stale folder deletion lost uploaded bytes")
+    await wait_activity(operator, lambda state: state["staging_reserved_bytes"] == 0 and state["mutations"] == 0)
+    print("PASS slow child upload holds no other write; the child commits after its folder and a stale folder deletion "
+          "preserves its bytes", flush=True)
 
     large = folder + "/download.bin"
     large_bytes = b"bounded transfer fixture\n" * 65536
@@ -337,7 +343,7 @@ async def extended_proofs(stack, operator, actors, clients, folder, nonce):
         baseline = await c.etag(upload_path)
         upload = asyncio.create_task(victim.request("PUT", "/dav/" + upload_path, data=incomplete_upload(),
                                                    headers={"If-Match": baseline, "Content-Length": str(4 * 1024 * 1024)}))
-        await wait_activity(operator, lambda state: state["active"].get(victim.identity, 0) > 0 and state["mutation_lock"])
+        await wait_activity(operator, lambda state: state["active"].get(victim.identity, 0) > 0 and state["uploads_receiving"] >= 1)
         revoked_at = time.monotonic()
         await asyncio.to_thread(operator.revoke, victim.identity)
         try:
@@ -351,7 +357,8 @@ async def extended_proofs(stack, operator, actors, clients, folder, nonce):
         if stopped - revoked_at > 30 or (await c.request("GET", "/dav/" + upload_path))[0] != b"old clean bytes\n":
             raise RuntimeError("Revoked staged upload changed remote bytes or exceeded cutoff")
         await victim.request("GET", "/dav/" + source, expected=(403,))
-        await wait_activity(operator, lambda state: state["mutations"] == 0 and not state["mutation_lock"])
+        await wait_activity(operator, lambda state: state["mutations"] == 0 and not state["mutation_lock"]
+                            and state["staging_reserved_bytes"] == 0)
         print(f"PASS staged upload cutoff {stopped-revoked_at:.3f}s; old remote bytes retained and new admission denied", flush=True)
     finally:
         stack.environment["ANJ_DEV_STREAM_DELAY"] = "0"
