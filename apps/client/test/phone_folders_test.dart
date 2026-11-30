@@ -15,6 +15,7 @@ import 'package:anj_cloud/core/sync/cloud_names.dart';
 import 'package:anj_cloud/core/sync/first_sync.dart';
 import 'package:anj_cloud/core/sync/name_rule.dart';
 import 'package:anj_cloud/core/sync/phone_folder_move.dart';
+import 'package:anj_cloud/core/sync/sync_cleanup.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/core/sync/sync_path_policy.dart';
 import 'package:anj_cloud/core/sync/worker.dart';
@@ -122,6 +123,44 @@ void main() {
       await engine.tick();
     }
   }
+
+  test('spec #62 fix round 1: with shared storage unreachable, cleanup of '
+      'phone- staging names stays owed and runs once it is back', () async {
+    const terminal = 'Music/old.mp3';
+    const terminalName = 'phone-download-12345678901234567890123456789012';
+    const orphanName = 'phone-download-22345678901234567890123456789012';
+    final terminalFile = File('$staging/$terminalName');
+    final orphanFile = File('$staging/$orphanName');
+    write(terminalFile, 'deleted staging bytes');
+    write(orphanFile, 'orphan staging bytes');
+    write(phone('Music/keep.mp3'), 'live file');
+    store.entries[terminal] = Entry(terminal, ItemKind.file)
+      ..status = 'deleted remotely';
+    store.operations['old-download'] = Operation(
+      'old-download',
+      'artifact',
+      terminal,
+      staged: '${fixture.path}/.anj-cloud-phone/$terminalName',
+      phase: 'complete',
+    )..data = {'name': terminalName, 'role': 'download'};
+    store.save();
+    start(paused: true);
+    // The row goes at once; its name and the shared sweep stay owed.
+    expect(store.entries[terminal], isNull);
+    expect(engine.cleanup.pending.map((n) => n.split('/').last).toSet(), {
+      terminalName,
+    });
+    expect(store.setting('cleanupSharedSweepOwedV1'), '1');
+    expect(jsonDecode(store.setting(SyncCleanup.purgeKey)!)['step'], 'done');
+    expect(terminalFile.existsSync(), isTrue);
+    engine.tree.phoneFolders!.setPaused(false);
+    await passes();
+    expect(terminalFile.existsSync(), isFalse);
+    expect(orphanFile.existsSync(), isFalse);
+    expect(engine.cleanup.pending, isEmpty);
+    expect(store.setting('cleanupSharedSweepOwedV1'), isNull);
+    expect(phone('Music/keep.mp3').readAsStringSync(), 'live file');
+  });
 
   group('AC1 mapping and names', () {
     test('the three top folders resolve to the phone folders; Videos is '

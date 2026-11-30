@@ -93,10 +93,24 @@ class PrivateArea {
     }
   }
 
+  /// A phone folder's tagged name while Android's shared staging cannot be
+  /// reached (All files access revoked, storage unmounted): not reachable
+  /// now, never "outside" (spec #62 fix round 1: its unlink stays owed).
+  bool unreachable(String staged) {
+    final phone = tree.phoneFolders;
+    return phone != null &&
+        p.basename(staged).startsWith(sharedStagingTag) &&
+        (phone.paused || phone.sharedStagePath == null);
+  }
+
   /// Removes [staged] from the private area. Never throws.
   PrivateUnlink unlink(String staged) {
     final path = resolve(staged);
-    if (path == null) return PrivateUnlink.outside;
+    if (path == null) {
+      return unreachable(staged)
+          ? PrivateUnlink.deferred
+          : PrivateUnlink.outside;
+    }
     try {
       final type = FileSystemEntity.typeSync(path, followLinks: false);
       if (type == FileSystemEntityType.notFound) return PrivateUnlink.absent;
@@ -468,13 +482,20 @@ class SyncCleanup {
   /// preserve is still being replayed for it.
   CleanupTotals dropRecoveryCopies() {
     bool waits(String path) => _moving(path) || _editing(path);
+    // A replacement's file is the live file until the new version is in
+    // place (it goes back to its name if the install never happens).
+    final replacing = {
+      for (final op in engine.manifest.operations.values)
+        if (op.data['replacing'] == true && op.staged != null)
+          p.basename(op.staged!),
+    };
     final names = <String>{
       for (final op in engine.manifest.operations.values)
         if (op.kind == 'retained' && op.staged != null && !waits(op.path))
           op.staged!,
       for (final entry in engine.manifest.entries.values)
         if (!waits(entry.path)) ...entry.preservedCopies,
-    };
+    }..removeWhere((name) => replacing.contains(p.basename(name)));
     return discard(names);
   }
 
@@ -731,9 +752,20 @@ class SyncCleanup {
 
   /// Step 3: every engine-made file in the private area that no record
   /// mentions (orphaned downloads, snapshots, copies, interrupted installs).
-  CleanupTotals _sweepOrphans() {
+  /// The shared-staging half of the orphan sweep could not run (Android's
+  /// shared storage was unreachable): owed to the first pass that reaches it.
+  static const sharedSweepKey = 'cleanupSharedSweepOwedV1';
+
+  /// Runs the owed shared-staging sweep once shared staging is reachable.
+  CleanupTotals sweepSharedIfOwed() {
+    if (engine.manifest.setting(sharedSweepKey) == null) return CleanupTotals();
+    return _sweepOrphans(sharedOnly: true);
+  }
+
+  CleanupTotals _sweepOrphans({bool sharedOnly = false}) {
     final keep = referencedNames();
     final names = <String>{};
+    var sharedRead = false;
     void listIn(String? directory, {bool tagged = false}) {
       if (directory == null) return;
       try {
@@ -746,16 +778,24 @@ class SyncCleanup {
           if (tagged != name.startsWith(sharedStagingTag)) continue;
           names.add(p.join(engine.tree.staging.path, name));
         }
+        if (tagged) sharedRead = true;
       } on FileSystemException {
         // Unreadable now: swept by the next purge step run, if any.
       }
     }
 
     final tree = engine.tree;
-    listIn(tree.native.stagePath(tree.stageFd));
+    if (!sharedOnly) listIn(tree.native.stagePath(tree.stageFd));
     final phone = tree.phoneFolders;
     if (phone != null && !phone.paused) {
       listIn(phone.sharedStagePath, tagged: true);
+    }
+    if (phone != null) {
+      if (sharedRead) {
+        engine.manifest.deleteSetting(sharedSweepKey);
+      } else {
+        engine.manifest.setSetting(sharedSweepKey, '1');
+      }
     }
     if (names.isEmpty) return CleanupTotals();
     engine.manifest.setSetting(

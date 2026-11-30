@@ -77,34 +77,71 @@ class Evictions {
   /// (spec #62). Set by the engine.
   void Function(List<String> names)? discard;
 
+  /// The conflict-copy name beside a path (the edit/edit rule, spec #62).
+  /// Set by the engine.
+  String Function(String path)? asideName;
+
+  /// Called with a root path a changed quarantine was put back at.
+  void Function(String path)? restored;
+
   /// A quarantined copy that cannot be released as proven is never a
-  /// Recovery copy (spec #62): the eviction ends. Bytes written into it
-  /// while the file was being freed are an edit: they go back to the path,
-  /// if it is free, and sync as one. Otherwise (a replacement is at the path,
-  /// the live file) the copy is deleted from the private area.
+  /// Recovery copy (spec #62). Freeing space is no deletion (decision #211):
+  /// bytes only this device has (written into the quarantine while it was
+  /// being freed) go back to the path, or beside it as a conflict copy when
+  /// the path is taken, and sync as an ordinary file. A put-back that fails
+  /// for a passing reason keeps the quarantine and its record for the next
+  /// pass. A copy of exactly the proven cloud version is deleted.
   void retain(Operation op, Entry entry, String reason) {
-    manifest.operations.remove(op.id);
-    manifest.save();
     final staged = op.staged;
-    if (staged == null) return;
-    if (reason == quarantineChangedConflict && info(staged) != null) {
-      try {
-        rootCurrent();
-        artifacts.native.restore(
-          tree.fd,
-          entry.path,
-          tree.stageFd,
-          p.basename(staged),
-        );
-        tree.own(entry.path);
-        artifacts.consumed(staged);
-        manifest.save();
-        return;
-      } on FileSystemException {
-        // The path is taken: that file is the live one.
-      }
+    if (staged == null || info(staged) == null) {
+      manifest.operations.remove(op.id);
+      manifest.save();
+      return;
     }
-    discard?.call([staged]);
+    if (reason != quarantineChangedConflict && !_changed(op, staged)) {
+      manifest.operations.remove(op.id);
+      manifest.save();
+      discard?.call([staged]);
+      return;
+    }
+    try {
+      rootCurrent();
+      final occupied = tree.statItem(entry.path) != null;
+      final target = occupied ? asideName?.call(entry.path) : entry.path;
+      if (target == null) throw const FileSystemException('No conflict name');
+      final parent = p.posix.dirname(target);
+      if (parent != '.') tree.ensureDirectory(parent);
+      artifacts.native.restore(tree.fd, target, tree.stageFd, p.basename(staged));
+      tree.own(target);
+      artifacts.consumed(staged);
+      manifest.operations.remove(op.id);
+      manifest.save();
+      restored?.call(target);
+    } on FileSystemException {
+      // A passing failure (a sharing violation, an I/O error): the changed
+      // bytes stay in their quarantine, recorded, and the next pass tries
+      // again. They are never deleted unplaced.
+      entry.status =
+          'Cloud pending: changed bytes are put back at the next pass.';
+      manifest.save();
+    }
+  }
+
+  /// Whether the quarantined [staged] bytes differ from the version this
+  /// eviction proved in the cloud (unknown counts as changed).
+  bool _changed(Operation op, String staged) {
+    if (op.hash == null) return true;
+    try {
+      return tree.native.copyAndHash(
+            tree.stageFd,
+            p.basename(staged),
+            null,
+            purpose: 'eviction',
+          ) !=
+          op.hash;
+    } on FileSystemException {
+      return true;
+    }
   }
 
   void recover(
@@ -277,7 +314,13 @@ class Evictions {
     manifest.save();
     if (!proof(op)) {
       final file = artifacts.reserve(entry.path, 'eviction-proof');
-      await cloud.download(entry.path, file, etag: op.expectedEtag!);
+      try {
+        await cloud.download(entry.path, file, etag: op.expectedEtag!);
+      } catch (_) {
+        // A failed proof download leaves no partial copy (spec #62).
+        discard?.call([tree.durablePath(file)]);
+        rethrow;
+      }
       rootCurrent();
       final actual = await hash(file);
       rootCurrent();

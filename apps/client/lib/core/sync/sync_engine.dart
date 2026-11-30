@@ -102,6 +102,7 @@ class SyncEngine {
     artifacts.finishInterruptedMoves();
     // An add copy the process did not finish (spec #43 Interruption).
     FileAdder.sweep(this);
+    _restoreInterruptedReplacements();
     // Spec #62 One-Time Purge: on the first open after the upgrade, before
     // any pass; resumable, and never run again once finished.
     cleanup.purgeOnce();
@@ -141,7 +142,9 @@ class SyncEngine {
   final Map<String, String?> localIdentities = {};
   late final Artifacts artifacts = Artifacts(manifest, tree);
   late final Evictions evictions = Evictions(manifest, tree, cloud, artifacts)
-    ..discard = cleanup.discard;
+    ..discard = cleanup.discard
+    ..asideName = conflictName
+    ..restored = markDirty;
   late final EditCompletion editing = EditCompletion(
     manifest,
     tree,
@@ -1041,6 +1044,7 @@ class SyncEngine {
       removedPaths: _forgetRows,
     );
     cleanup.drainPending();
+    cleanup.sweepSharedIfOwed();
   }
 
   void _forgetRows(Iterable<String> paths) {
@@ -1112,8 +1116,19 @@ class SyncEngine {
   /// The editor copy [file] of [work] (bytes [hash]) becomes a new file
   /// beside [entry] under its conflict name (spec #62: Keep both, done
   /// automatically); the session then ends.
-  void _editorCopyAside(Operation work, Entry entry, File file, String hash) {
-    final copy = artifacts.reserve(work.path, 'conflict-edited-copy');
+  void _editorCopyAside(
+    Operation work,
+    Entry entry,
+    File file,
+    String hash, {
+    String? beside,
+  }) {
+    final aside = conflictName(beside ?? work.path);
+    final copy = artifacts.reserve(
+      work.path,
+      'conflict-edited-copy',
+      stageFor: aside,
+    );
     final copied = tree.native.copyAndHash(
       tree.stageFd,
       p.basename(file.path),
@@ -1127,12 +1142,103 @@ class SyncEngine {
       );
     }
     artifacts.complete(copy, hash: copied);
-    final aside = conflictName(work.path);
     installOwned(aside, copy);
     // The new file's own staging record goes with its row, like a
     // download's; nothing else holds these bytes.
     markDirty(aside);
     _endWorkingSession(work, entry);
+  }
+
+  /// Deletes of items never uploaded (spec #62): device-only, so they
+  /// complete in the pass that handles them, offline too, with no listing.
+  void _deleteDeviceOnly(Map<String, LocalItem> local) {
+    for (final op
+        in manifest.operations.values
+            .where((o) => o.kind == 'delete' && o.expectedEtag == null)
+            .toList()) {
+      final entry = manifest.entries[op.path];
+      if (entry == null ||
+          entry.etag != null ||
+          _held(op.path) ||
+          isTopFolder(op.path)) {
+        continue;
+      }
+      try {
+        if (entry.kind == ItemKind.directory) {
+          final here = local[op.path];
+          _removeLocalSubtree(op.path, local);
+          if (here != null && here.identity != null) {
+            try {
+              tree.removeEmptyDirectory(op.path, here.identity!);
+            } on FileSystemException {
+              // Only excluded files hold it: left alone, never uploaded.
+              ignored.add(op.path, folder: true);
+            }
+            local.remove(op.path);
+          }
+        }
+        acknowledgeDelete(entry, op, local, versionKnown: false);
+        entry.status = 'removed locally';
+      } on FileSystemException catch (error) {
+        // Held open (Windows) or changing: retried at the next pass.
+        entry.status = 'delete pending: $error';
+        _dirty.add(op.path);
+      }
+    }
+  }
+
+  /// The new path of [entry]'s cloud file when the listing holds it under
+  /// another name (same file ID and kind): a rename, not a deletion.
+  String? _renamedInCloud(Entry entry, Map<String, RemoteItem> remote) {
+    final id = entry.fileId;
+    if (id == null) return null;
+    for (final item in remote.values) {
+      if (item.fileId == id &&
+          item.kind == entry.kind &&
+          item.path != entry.path) {
+        return item.path;
+      }
+    }
+    return null;
+  }
+
+  /// Keeps what only this device holds of [entry] beside [renamedTo] (spec
+  /// #62, decision #211: a rename is no deletion): every edited editor copy
+  /// and an unsynchronized edit of the file itself become conflict copies,
+  /// ordinary files that upload. Returns the local item still at the old
+  /// name (null once it was set aside).
+  LocalItem? _keepEditsBeside(
+    Entry entry,
+    LocalItem? here,
+    String renamedTo,
+    Map<String, RemoteItem> remote,
+  ) {
+    for (final work in manifest.operationsAt(entry.path).toList()) {
+      if (work.kind != 'working' || work.staged == null) continue;
+      final File file;
+      final String hash;
+      try {
+        file = artifacts.resolve(work.staged!);
+        if (!file.existsSync()) continue;
+        hash = tree.native.copyAndHash(
+          tree.stageFd,
+          p.basename(file.path),
+          null,
+          purpose: 'working',
+        );
+      } on FileSystemException {
+        continue;
+      }
+      if (hash == work.hash && !artifacts.workingEdited(work)) continue;
+      _editorCopyAside(work, entry, file, hash, beside: renamedTo);
+    }
+    if (here != null &&
+        here.kind == ItemKind.file &&
+        here.hash != entry.baselineHash) {
+      setAsideAsConflict(entry.path, here, remote: remote, beside: renamedTo);
+      return null;
+    }
+    return here;
   }
 
   /// Removes everything still here beneath the deleted folder [folder]
@@ -1188,6 +1294,7 @@ class SyncEngine {
     String path,
     LocalItem here, {
     Map<String, RemoteItem> remote = const {},
+    String? beside,
   }) {
     final identity = here.identity;
     if (identity == null) {
@@ -1196,11 +1303,15 @@ class SyncEngine {
       );
     }
     final aside = conflictName(
-      path,
+      beside ?? path,
       folder: here.kind == ItemKind.directory,
       remote: remote,
     );
     tree.native.checkRoot(tree.fd, tree.root.path);
+    if (beside != null) {
+      final parent = p.posix.dirname(aside);
+      if (parent != '.') tree.ensureDirectory(parent);
+    }
     tree.native.renameExclusive(tree.fd, path, aside, identity);
     // The item there is no longer the rows' item: never paired with them as
     // a local move (which would move the cloud's item too).
@@ -1239,10 +1350,68 @@ class SyncEngine {
           record.staged!,
     ];
     final before = entry.preservedCopies.length;
-    preserve(entry);
+    // Marked as a replacement: a crash before the install puts the file
+    // back at its name at the next start ([_restoreInterruptedReplacements]).
+    preserve(entry, facts: const {'replacing': true});
     final preserved = entry.preservedCopies.skip(before).toList();
-    installOwned(entry.path, copy);
+    try {
+      installOwned(entry.path, copy);
+    } on FileSystemException {
+      // The install failed (a sharing violation, an I/O error): the file
+      // goes back to its name and the row retries; it is never left only
+      // in private staging (spec #62: a replacement is no deletion).
+      for (final staged in preserved) {
+        try {
+          _putBack(entry.path, staged);
+          entry.expectedPresent = true;
+        } on FileSystemException {
+          // Something is at the name now: that file is the live one.
+        }
+      }
+      manifest.save();
+      rethrow;
+    }
     cleanup.discard([...preserved, ...aliases]);
+  }
+
+  /// Renames the private copy [staged] back to root [path] (never replacing
+  /// anything) and drops every record of it.
+  void _putBack(String path, String staged) {
+    tree.native.checkRoot(tree.fd, tree.root.path);
+    artifacts.native.restore(tree.fd, path, tree.stageFd, p.basename(staged));
+    tree.own(path);
+    artifacts.consumed(staged);
+    manifest.operations.removeWhere(
+      (_, o) => o.kind == 'preserve' && o.staged == staged,
+    );
+    manifest.save();
+    markDirty(path);
+  }
+
+  /// A replacement a crash interrupted between moving the file aside and
+  /// installing the new version (spec #62): the file goes back to its name
+  /// before any pass, and the next pass installs the new version again.
+  void _restoreInterruptedReplacements() {
+    for (final op
+        in manifest.operations.values
+            .where(
+              (o) =>
+                  (o.kind == 'retained' || o.kind == 'preserve') &&
+                  o.data['replacing'] == true &&
+                  o.staged != null,
+            )
+            .toList()) {
+      if (tree.phonePaused(path: op.path, staged: op.staged)) continue;
+      try {
+        if (tree.statItem(op.path) != null) continue;
+        if (!artifacts.resolve(op.staged!).existsSync()) continue;
+        _putBack(op.path, op.staged!);
+        manifest.entries[op.path]?.expectedPresent = true;
+        manifest.save();
+      } on FileSystemException {
+        // Retried at the next start; never deleted meanwhile.
+      }
+    }
   }
 
   /// Removes this device's file at [entry]'s path for a deletion or a
@@ -1272,13 +1441,20 @@ class SyncEngine {
   Future<File> remoteCopy(RemoteItem remote, String purpose) async {
     tree.native.checkRoot(tree.fd, tree.root.path);
     final file = artifacts.reserve(remote.path, purpose);
-    await cloud.download(remote.path, file, etag: remote.etag);
-    tree.native.checkRoot(tree.fd, tree.root.path);
-    artifacts.complete(
-      file,
-      hash: await fileHash(file, purpose),
-      etag: remote.etag,
-    );
+    try {
+      await cloud.download(remote.path, file, etag: remote.etag);
+      tree.native.checkRoot(tree.fd, tree.root.path);
+      artifacts.complete(
+        file,
+        hash: await fileHash(file, purpose),
+        etag: remote.etag,
+      );
+    } catch (_) {
+      // A failed transfer leaves nothing behind: its partial copy goes now
+      // and the next attempt reserves afresh (spec #62).
+      cleanup.discard([tree.durablePath(file)]);
+      rethrow;
+    }
     tree.native.checkRoot(tree.fd, tree.root.path);
     return file;
   }
@@ -5260,6 +5436,7 @@ class SyncEngine {
         entry.localIdentity = null;
       }
     }
+    _deleteDeviceOnly(local);
     manifest.save();
     // Local state is recorded. Without a due listing or new local work the
     // pass ends here: no network request and no root mutation follow.
@@ -6020,10 +6197,18 @@ class SyncEngine {
           continue;
         }
         if (current == null && entry.etag != null) {
+          // Renamed in the cloud, but not followed here as a move (its
+          // editor records could not move): the item lives on, so this is
+          // no deletion (decision #211). Edits only this device holds are
+          // kept beside its new name as conflict copies first.
+          final renamedTo = _renamedInCloud(entry, remote);
+          final still = renamedTo == null
+              ? here
+              : _keepEditsBeside(entry, here, renamedTo, remote);
           // Another device's deletion, or a descendant of a folder this
           // client deleted: gone here too, unsynchronized edits included
           // (spec #62: a deletion beats edits).
-          if (here != null) {
+          if (still != null) {
             removeLocalFile(entry, status: 'deleted remotely');
           } else {
             entry.etag = null;
@@ -6059,7 +6244,14 @@ class SyncEngine {
             entry.recordRemoteVersion(current.etag, hash);
             entry.expectedPresent = true;
             entry.status = 'current local';
+            // Both devices saved the same bytes: the downloaded copy (and an
+            // unsent upload's snapshot) is never installed or sent, so it
+            // goes now (spec #62: nothing accumulates on a live row).
             if (pendingUpload != null) finish(pendingUpload);
+            cleanup.discard([
+              tree.durablePath(copy),
+              ?pendingUpload?.staged,
+            ]);
           } else {
             // Edited on both sides (spec #62, decision #211): the cloud
             // version keeps the name, and this device's version goes beside

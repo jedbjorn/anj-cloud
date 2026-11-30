@@ -913,7 +913,7 @@ void main() {
 
   for (final activeEdit in [true, false]) {
     test(
-      'cloud move with ${activeEdit ? 'an active edit' : 'conflicting ownership'} on unmovable records: the old row and its sessions are cleared (spec #62)',
+      'cloud move with ${activeEdit ? 'an active edit' : 'conflicting ownership'} on unmovable records: a rename is no deletion, the edit survives beside the new name (spec #62 fix round 1)',
       () async {
         await fixture.seed(
           legacy: true,
@@ -953,16 +953,31 @@ void main() {
           await cloud.move(_path, destination, etag: cloud.versions[_path]!);
           await phone.tick();
           await phone.tick();
-          // Records that cannot follow the move keep the old row, which the
-          // engine reads as gone (its new name arrives as a download). Spec
-          // #62: that row and its editor sessions are cleared with it.
-          // Flagged follow-up: an active edit is dropped here too.
-          expect(store.operations[id], isNull);
-          expect(store.operations[owner], isNull);
+          await phone.tick();
+          // Records that cannot follow the move leave the old row behind;
+          // the cloud file lives on under its new name, so this is no
+          // deletion (decision #211). The edit only this device holds is
+          // saved beside the new name as an ordinary conflict copy that
+          // syncs; an unedited session simply ends with the old row.
           expect(store.entries.containsKey(_path), isFalse);
           expect(store.entries[destination]!.conflict, isNull);
-          expect(cloud.files.keys, [destination]);
           expect(cloud.files[destination], utf8.encode(_original));
+          final asides = [
+            for (final key in cloud.files.keys)
+              if (key.startsWith('Music/other-name (conflict ')) key,
+          ];
+          if (activeEdit) {
+            expect(asides, hasLength(1));
+            expect(cloud.files[asides.single], utf8.encode(_edit));
+            expect(
+              File('${fixture.access.base}/${asides.single}')
+                  .readAsStringSync(),
+              _edit,
+            );
+          } else {
+            expect(asides, isEmpty);
+            expect(cloud.files.keys, [destination]);
+          }
         } finally {
           phone.close();
           routing.setPaused(true);
