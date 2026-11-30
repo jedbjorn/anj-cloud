@@ -1078,19 +1078,19 @@ class SyncEngine {
         device.length > 40 ? device.substring(0, 40).trim() : device,
       date,
     ].join(' ');
-    for (var n = 1; ; n++) {
+    for (var n = 1; n <= 1000; n++) {
       final candidate = '$stem ($label${n == 1 ? '' : ' $n'})$ext';
       final at = parent == '.' ? candidate : '$parent/$candidate';
       if (!manifest.entries.containsKey(at) &&
           !remote.containsKey(at) &&
-          FileSystemEntity.typeSync(
-                p.join(tree.root.path, at),
-                followLinks: false,
-              ) ==
-              FileSystemEntityType.notFound) {
+          // Through the boundary: a phone folder's name is in shared
+          // storage (spec #52).
+          !_exists(at)) {
         return at;
       }
     }
+    // Retried at the next pass (the folder is unreadable now).
+    throw FileSystemException('No free conflict name beside the item', path);
   }
 
   /// Ends editor session [work] of [entry] (a deletion won, or an edit to a
@@ -1173,6 +1173,14 @@ class SyncEngine {
     manifest.save();
   }
 
+  bool _exists(String path) {
+    try {
+      return tree.statItem(path) != null;
+    } on FileSystemException {
+      return true;
+    }
+  }
+
   /// Moves this device's item at [path] (still [here]) aside to its conflict
   /// name (spec #62): it is a new, ordinary item there, which the next pass
   /// uploads. Returns the new path.
@@ -1194,6 +1202,16 @@ class SyncEngine {
     );
     tree.native.checkRoot(tree.fd, tree.root.path);
     tree.native.renameExclusive(tree.fd, path, aside, identity);
+    // The item there is no longer the rows' item: never paired with them as
+    // a local move (which would move the cloud's item too).
+    for (final row in manifest.entries.values) {
+      if (withinOrAt(path, row.path)) {
+        row
+          ..localIdentity = null
+          ..localBirth = null;
+      }
+    }
+    manifest.save();
     if (_watching && _view != null) {
       _drop(path);
       watcher!.retainUnder(path, const {});
@@ -1207,11 +1225,24 @@ class SyncEngine {
   /// moved into private staging and deleted at once (no Recovery copy,
   /// spec #62); a crash between the two leaves a copy the next pass deletes.
   void replaceOwned(Entry entry, File copy) {
+    // The replaced version's own staging names (a download's hard-linked
+    // alias) go with it.
+    final incoming = tree.durablePath(copy);
+    final aliases = [
+      for (final record in _artifactsFor(entry.path))
+        if (record.staged != null &&
+            record.staged != incoming &&
+            const {'download', 'conflict'}.contains(record.data['role']) &&
+            !manifest.operations.values.any(
+              (o) => o.kind != 'artifact' && o.staged == record.staged,
+            ))
+          record.staged!,
+    ];
     final before = entry.preservedCopies.length;
     preserve(entry);
     final preserved = entry.preservedCopies.skip(before).toList();
     installOwned(entry.path, copy);
-    cleanup.discard(preserved);
+    cleanup.discard([...preserved, ...aliases]);
   }
 
   /// Removes this device's file at [entry]'s path for a deletion or a
@@ -5449,9 +5480,10 @@ class SyncEngine {
         continue;
       }
       if (operation(work.path, 'delete') != null || current == null) {
-        // A deletion beats the edit (spec #62): the editor copy goes with
-        // the file.
-        _endWorkingSession(work, entry);
+        // Deleted here or in the cloud, or moved in the cloud (applied later
+        // in this pass): nothing is uploaded at this name. A deletion beats
+        // the edit (spec #62): the session goes with the row's cleanup once
+        // the deletion is done; a moved item's session follows the move.
         continue;
       }
       if (current.etag != work.expectedEtag ||

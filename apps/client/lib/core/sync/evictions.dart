@@ -77,14 +77,34 @@ class Evictions {
   /// (spec #62). Set by the engine.
   void Function(List<String> names)? discard;
 
-  /// A quarantined copy that cannot be released as proven (a replacement
-  /// is at its path, or its bytes changed) is no Recovery copy (spec #62):
-  /// the eviction ends and the copy is deleted from the private area. The
-  /// file at the path, if any, is the live one.
+  /// A quarantined copy that cannot be released as proven is never a
+  /// Recovery copy (spec #62): the eviction ends. Bytes written into it
+  /// while the file was being freed are an edit: they go back to the path,
+  /// if it is free, and sync as one. Otherwise (a replacement is at the path,
+  /// the live file) the copy is deleted from the private area.
   void retain(Operation op, Entry entry, String reason) {
     manifest.operations.remove(op.id);
     manifest.save();
-    if (op.staged != null) discard?.call([op.staged!]);
+    final staged = op.staged;
+    if (staged == null) return;
+    if (reason == quarantineChangedConflict && info(staged) != null) {
+      try {
+        rootCurrent();
+        artifacts.native.restore(
+          tree.fd,
+          entry.path,
+          tree.stageFd,
+          p.basename(staged),
+        );
+        tree.own(entry.path);
+        artifacts.consumed(staged);
+        manifest.save();
+        return;
+      } on FileSystemException {
+        // The path is taken: that file is the live one.
+      }
+    }
+    discard?.call([staged]);
   }
 
   void recover(

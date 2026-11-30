@@ -376,7 +376,9 @@ Set<String> activeSyncing(
   final result = <String>{};
   for (final path in syncing) {
     final entry = known[path];
-    if (entry == null || (entry['kind'] == 'file' && !needsAttention(entry))) {
+    // A file too large for the server is never sent: never shown syncing.
+    if (entry == null ||
+        (entry['kind'] == 'file' && !needsAttention(entry) && !tooLarge(entry))) {
       result.add(path);
     }
   }

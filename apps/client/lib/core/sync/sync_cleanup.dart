@@ -212,6 +212,13 @@ class SyncCleanup {
   /// Test seam: called after each committed purge chunk (a crash point).
   void Function(String step, CleanupTotals sofar)? afterChunk;
 
+  /// The same seam for a purge run by the engine's constructor, before any
+  /// instance hook can be set (the seeded-profile fixture's kill point).
+  static void Function(String step, CleanupTotals sofar)? debugAfterChunk;
+
+  void _chunkDone(String step, CleanupTotals sofar) =>
+      (afterChunk ?? debugAfterChunk)?.call(step, sofar);
+
   /// The private names [op] holds: its staged file and, for a staging
   /// record, its recorded name.
   Set<String> namesOf(Operation op) => {
@@ -311,10 +318,9 @@ class SyncCleanup {
             .toList()
           ..sort();
     if (roots.isEmpty && settings == null) return totals;
-    final rows = <String>{};
+    var rows = <String>{};
     for (final root in roots) {
       if (rows.contains(root)) continue;
-      if (limit != null && rows.length >= limit) break;
       rows.add(root);
       final entry = entries[root]!;
       if (entry.kind != ItemKind.directory) continue;
@@ -336,9 +342,25 @@ class SyncCleanup {
         }
       }
     }
+    if (limit != null && rows.length > limit) {
+      // A bounded chunk: deepest rows first, so a folder's row goes only
+      // with or after everything beneath it, and a crash between chunks
+      // leaves the folder terminal for the next one.
+      int depth(String path) => '/'.allMatches(path).length;
+      rows = (rows.toList()..sort((a, b) {
+            final order = depth(b).compareTo(depth(a));
+            return order != 0 ? order : a.compareTo(b);
+          }))
+          .take(limit)
+          .toSet();
+    }
+    // A device-Trash entry an earlier version made keeps its copy and the
+    // staging record its Restore relies on until it expires.
+    final held = _heldNames();
     final cancelled = <Operation>[
       for (final op in engine.manifest.operations.values)
         if (!_untouchedKinds.contains(op.kind) &&
+            !namesOf(op).any((n) => held.contains(p.basename(n))) &&
             rows.contains(
               op.kind == 'artifact'
                   ? (op.data['entryPath'] ?? op.path) as String
@@ -387,11 +409,34 @@ class SyncCleanup {
     return totals;
   }
 
+  /// Names records this rule never cancels still hold (device-Trash entries,
+  /// exclusion bookkeeping).
+  Set<String> _heldNames() => referencedNames(
+    operations: engine.manifest.operations.values.where(
+      (Operation o) => _keptKinds.contains(o.kind),
+    ),
+    entries: const [],
+  );
+
   /// Deletes the private names [staged] now (a check copy once its download
   /// is installed, a replaced file's preserved copy, a discarded editor
   /// copy): every record and reference to them goes first, then the names.
   CleanupTotals discard(Iterable<String> staged) {
-    final names = {for (final name in staged) area.recorded(name)};
+    // Never a name live work still holds (an editor session, an upload, an
+    // eviction) or a device-Trash entry.
+    final held = {
+      ..._heldNames(),
+      ...referencedNames(
+        operations: engine.manifest.operations.values.where(
+          (Operation o) => !const {'artifact', 'retained'}.contains(o.kind),
+        ),
+        entries: const [],
+      ),
+    };
+    final names = {
+      for (final name in staged)
+        if (!held.contains(p.basename(name))) area.recorded(name),
+    };
     if (names.isEmpty) return CleanupTotals();
     final bare = {for (final name in names) p.basename(name)};
     bool mine(String? value) =>
@@ -422,17 +467,23 @@ class SyncCleanup {
   /// interrupted by a crash, a copy an earlier version made) goes, unless a
   /// preserve is still being replayed for it.
   CleanupTotals dropRecoveryCopies() {
+    bool waits(String path) => _moving(path) || _editing(path);
     final names = <String>{
       for (final op in engine.manifest.operations.values)
-        if (op.kind == 'retained' &&
-            op.staged != null &&
-            !_moving(op.path))
+        if (op.kind == 'retained' && op.staged != null && !waits(op.path))
           op.staged!,
       for (final entry in engine.manifest.entries.values)
-        if (!_moving(entry.path)) ...entry.preservedCopies,
+        if (!waits(entry.path)) ...entry.preservedCopies,
     };
     return discard(names);
   }
+
+  /// An editor session or its Finish is still in progress on [path]: a copy
+  /// its completion set aside (an editor's save racing the Finish) waits
+  /// until that work ends.
+  bool _editing(String path) => engine.manifest
+      .operationsAt(path)
+      .any((Operation o) => o.kind == 'working' || o.kind == 'finish-editing');
 
   /// Unlinks the names on the pending list; a name gone (or never ours)
   /// leaves the list, a deferred one stays for the next pass.
@@ -546,7 +597,7 @@ class SyncCleanup {
         totals.add(chunk);
         if (chunk.entries == 0) break;
         engine.manifest.setSetting(purgeKey, progress(1)[purgeKey]!);
-        afterChunk?.call('terminal', totals);
+        _chunkDone('terminal', totals);
       }
       step = 2;
       engine.manifest.setSetting(purgeKey, progress(step)[purgeKey]!);
@@ -555,13 +606,13 @@ class SyncCleanup {
       totals.add(_purgeRecoveryCopies());
       step = 3;
       engine.manifest.setSetting(purgeKey, progress(step)[purgeKey]!);
-      afterChunk?.call('recovery', totals);
+      _chunkDone('recovery', totals);
     }
     if (step == 3) {
       totals.add(_sweepOrphans());
       step = 4;
       engine.manifest.setSetting(purgeKey, progress(step)[purgeKey]!);
-      afterChunk?.call('orphans', totals);
+      _chunkDone('orphans', totals);
     }
     if (step == 4) {
       totals.entries += _resolveRecordedConflicts();
