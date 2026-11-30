@@ -483,10 +483,14 @@ class SyncCleanup {
   CleanupTotals dropRecoveryCopies() {
     bool waits(String path) => _moving(path) || _editing(path);
     // A replacement's file is the live file until the new version is in
-    // place (it goes back to its name if the install never happens).
+    // place (it goes back to its name if the install never happens). Once a
+    // pass has established the row at its name (a replacement interrupted
+    // after its install), the set-aside copy is obsolete (fix round 2).
     final replacing = {
       for (final op in engine.manifest.operations.values)
-        if (op.data['replacing'] == true && op.staged != null)
+        if (op.data['replacing'] == true &&
+            op.staged != null &&
+            !_established(op.path))
           p.basename(op.staged!),
     };
     final names = <String>{
@@ -497,6 +501,26 @@ class SyncCleanup {
         if (!waits(entry.path)) ...entry.preservedCopies,
     }..removeWhere((name) => replacing.contains(p.basename(name)));
     return discard(names);
+  }
+
+  /// The row at [path] is synchronized with the cloud and its file is at its
+  /// name: whatever was set aside for a replacement there is obsolete.
+  bool _established(String path) {
+    final entry = engine.manifest.entries[path];
+    if (entry == null ||
+        entry.kind != ItemKind.file ||
+        entry.etag == null ||
+        entry.baselineHash == null ||
+        !entry.expectedPresent ||
+        entry.status != 'current local' ||
+        engine.operation(path, 'upload') != null) {
+      return false;
+    }
+    try {
+      return engine.tree.statItem(path)?.kind == ItemKind.file;
+    } on FileSystemException {
+      return false;
+    }
   }
 
   /// An editor session or its Finish is still in progress on [path]: a copy
@@ -790,6 +814,15 @@ class SyncCleanup {
     if (phone != null && !phone.paused) {
       listIn(phone.sharedStagePath, tagged: true);
     }
+    // The names are on the pending list before the debt is cleared (fix
+    // round 2): a stop between the two writes leaves one or both, never
+    // neither.
+    if (names.isNotEmpty) {
+      engine.manifest.setSetting(
+        pendingKey,
+        jsonEncode({...pending, ...names}.toList()..sort()),
+      );
+    }
     if (phone != null) {
       if (sharedRead) {
         engine.manifest.deleteSetting(sharedSweepKey);
@@ -798,10 +831,6 @@ class SyncCleanup {
       }
     }
     if (names.isEmpty) return CleanupTotals();
-    engine.manifest.setSetting(
-      pendingKey,
-      jsonEncode({...pending, ...names}.toList()..sort()),
-    );
     return drainPending();
   }
 

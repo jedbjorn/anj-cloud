@@ -1151,7 +1151,16 @@ class SyncEngine {
 
   /// Deletes of items never uploaded (spec #62): device-only, so they
   /// complete in the pass that handles them, offline too, with no listing.
+  /// An item with an upload already sent whose outcome is unknown (its
+  /// response was lost) may be in the cloud: its delete waits for the
+  /// gateway (fix round 2).
   void _deleteDeviceOnly(Map<String, LocalItem> local) {
+    bool uploadSent(String path) => manifest.operations.values.any(
+      (o) =>
+          o.kind == 'upload' &&
+          o.data['dispatchState'] == 'started' &&
+          withinOrAt(path, o.path),
+    );
     for (final op
         in manifest.operations.values
             .where((o) => o.kind == 'delete' && o.expectedEtag == null)
@@ -1160,7 +1169,8 @@ class SyncEngine {
       if (entry == null ||
           entry.etag != null ||
           _held(op.path) ||
-          isTopFolder(op.path)) {
+          isTopFolder(op.path) ||
+          uploadSent(op.path)) {
         continue;
       }
       try {
@@ -1226,8 +1236,14 @@ class SyncEngine {
           null,
           purpose: 'working',
         );
-      } on FileSystemException {
-        continue;
+      } on FileSystemException catch (error) {
+        // Unreadable now (a save in progress, a sharing violation): the
+        // copy and its session are kept and the pass retries; nothing is
+        // removed on a read error (spec #62 fix round 2).
+        throw CloudFailure(
+          'The edited copy cannot be read now (${error.message}). '
+          'Retried at the next pass.',
+        );
       }
       if (hash == work.hash && !artifacts.workingEdited(work)) continue;
       _editorCopyAside(work, entry, file, hash, beside: renamedTo);
@@ -1241,13 +1257,52 @@ class SyncEngine {
     return here;
   }
 
+  /// [folder] was renamed in the cloud to [renamedTo] but not followed here
+  /// as a move (spec #62 fix round 2): a rename for everything beneath it,
+  /// so each file's edits only this device holds are kept beside its new
+  /// path exactly as for a renamed file ([_keepEditsBeside]); a file never
+  /// uploaded is kept the same way. What was set aside leaves [local], so
+  /// the folder's removal never touches it.
+  void _keepEditsBelow(
+    String folder,
+    String renamedTo,
+    Map<String, LocalItem> local,
+    Map<String, RemoteItem> remote,
+  ) {
+    final paths = {
+      for (final entry in manifest.entries.values)
+        if (entry.kind == ItemKind.file && p.posix.isWithin(folder, entry.path))
+          entry.path,
+      for (final item in local.values)
+        if (item.kind == ItemKind.file && p.posix.isWithin(folder, item.path))
+          item.path,
+    }.toList()..sort();
+    for (final path in paths) {
+      final target = p.posix.join(
+        renamedTo,
+        p.posix.relative(path, from: folder),
+      );
+      final entry = manifest.entries[path];
+      final here = local[path];
+      if (entry == null) {
+        setAsideAsConflict(path, here!, remote: remote, beside: target);
+        local.remove(path);
+      } else if (_keepEditsBeside(entry, here, target, remote) == null &&
+          here != null) {
+        local.remove(path);
+      }
+    }
+  }
+
   /// Removes everything still here beneath the deleted folder [folder]
   /// (spec #62), deepest first: files move into private staging, where
   /// their rows' cleanup deletes them; folders are removed once empty. An
   /// excluded name is left alone (and keeps its folders).
   void _removeLocalSubtree(String folder, Map<String, LocalItem> local) {
     final inside =
-        local.values.where((item) => p.posix.isWithin(folder, item.path)).toList()
+        local.values
+            .where((item) => p.posix.isWithin(folder, item.path))
+            .toList()
           ..sort((a, b) => b.path.length.compareTo(a.path.length));
     for (final item in inside) {
       final entry = manifest.entries.putIfAbsent(
@@ -5865,6 +5920,22 @@ class SyncEngine {
         continue;
       }
       if (_holdTopDeletion(op, entry)) continue;
+      if (op.expectedEtag == null && entry.kind == ItemKind.file) {
+        final sent = operation(op.path, 'upload');
+        if (current != null && sent?.data['dispatchState'] == 'started') {
+          // An upload was sent and its outcome is not known yet (its
+          // response was lost; fix round 2): the cloud may hold this
+          // device's file, so the delete waits until the upload is
+          // reconciled.
+          _dirty.add(op.path);
+          continue;
+        }
+        if (entry.etag != null) {
+          // That reconciliation proved the cloud holds this device's upload
+          // (same bytes): the delete is sent there.
+          op.expectedEtag = entry.etag;
+        }
+      }
       if (op.expectedEtag == null || entry.etag == null) {
         // Never uploaded (spec #62): simply removed here; the cloud, which
         // never had it, is not asked (an item of the same name there is
@@ -5992,10 +6063,15 @@ class SyncEngine {
       for (final entry in manifest.entries.values)
         if (_blocks(entry)) entry.path,
     };
+    // Folders renamed in the cloud whose edits beneath could not be kept
+    // yet: everything in them waits for the next pass (spec #62).
+    final renamesWaiting = <String>{};
     bool blocked(String path) {
       var parent = p.posix.dirname(path);
       while (parent != '.') {
-        if (blockers.contains(parent)) return true;
+        if (blockers.contains(parent) || renamesWaiting.contains(parent)) {
+          return true;
+        }
         parent = p.posix.dirname(parent);
       }
       return false;
@@ -6125,6 +6201,21 @@ class SyncEngine {
           }
           if (current == null &&
               (entry.etag != null || entry.status.startsWith('deleted'))) {
+            // Renamed in the cloud but not followed here as a move: no
+            // deletion for what is beneath it (decision #211); edits only
+            // this device holds are kept beside the new paths first. Until
+            // that succeeds the folder and everything in it wait.
+            final renamedTo = entry.etag == null
+                ? null
+                : _renamedInCloud(entry, remote);
+            if (renamedTo != null) {
+              try {
+                _keepEditsBelow(path, renamedTo, local, remote);
+              } on Exception {
+                renamesWaiting.add(path);
+                rethrow;
+              }
+            }
             // Deleted in the cloud, or here: the deletion wins over anything
             // changed or unsynchronized beneath it (spec #62).
             _deletedFolders.add(path);

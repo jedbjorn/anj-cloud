@@ -25,6 +25,21 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'fakes.dart';
 
+/// A profile store that can be armed to stop the app right after the owed
+/// shared sweep is cleared (spec #62 fix round 2); unarmed it is a Manifest.
+class _StopAfterSweepManifest extends Manifest {
+  _StopAfterSweepManifest(super.directory);
+  bool armed = false;
+
+  @override
+  void deleteSetting(String key, {bool cache = false}) {
+    super.deleteSetting(key, cache: cache);
+    if (armed && key == 'cleanupSharedSweepOwedV1') {
+      throw StateError('fixture: stopped after the owed sweep was cleared');
+    }
+  }
+}
+
 void main() {
   setUpAll(() => SyncEngine.debugTopDeleteSettleAll = Duration.zero);
   tearDownAll(() => SyncEngine.debugTopDeleteSettleAll = null);
@@ -61,7 +76,7 @@ void main() {
       Directory('$base/$name').createSync(recursive: true);
     }
     cloud = FakeCloud();
-    store = Manifest(Directory('${fixture.path}/profile'))
+    store = _StopAfterSweepManifest(Directory('${fixture.path}/profile'))
       ..setSetting('retention', 'local');
   });
   tearDown(() {
@@ -159,6 +174,33 @@ void main() {
     expect(orphanFile.existsSync(), isFalse);
     expect(engine.cleanup.pending, isEmpty);
     expect(store.setting('cleanupSharedSweepOwedV1'), isNull);
+    expect(phone('Music/keep.mp3').readAsStringSync(), 'live file');
+  });
+
+  test('spec #62 fix round 2: a stop right after the owed shared sweep is '
+      'cleared leaves its names pending; the orphan goes after the '
+      'restart', () async {
+    const orphanName = 'phone-download-32345678901234567890123456789012';
+    final orphan = File('$staging/$orphanName');
+    write(orphan, 'orphan staging bytes');
+    write(phone('Music/keep.mp3'), 'live file');
+    start(paused: true);
+    expect(store.setting('cleanupSharedSweepOwedV1'), '1');
+    engine.tree.phoneFolders!.setPaused(false);
+    (store as _StopAfterSweepManifest).armed = true;
+    await expectLater(engine.tick(), throwsStateError);
+    // The debt is cleared, but its names are already pending.
+    expect(store.setting('cleanupSharedSweepOwedV1'), isNull);
+    expect(engine.cleanup.pending.map((n) => n.split('/').last).toSet(), {
+      orphanName,
+    });
+    engine.close();
+    open = false;
+    store = Manifest(Directory('${fixture.path}/profile'));
+    start();
+    await passes();
+    expect(orphan.existsSync(), isFalse);
+    expect(engine.cleanup.pending, isEmpty);
     expect(phone('Music/keep.mp3').readAsStringSync(), 'live file');
   });
 

@@ -98,7 +98,8 @@ class Evictions {
       manifest.save();
       return;
     }
-    if (reason != quarantineChangedConflict && !_changed(op, staged)) {
+    if (reason != quarantineChangedConflict && _releaseUnchanged(op, staged)) {
+      // Unlinked under the guard; its records go (the name is absent now).
       manifest.operations.remove(op.id);
       manifest.save();
       discard?.call([staged]);
@@ -111,7 +112,12 @@ class Evictions {
       if (target == null) throw const FileSystemException('No conflict name');
       final parent = p.posix.dirname(target);
       if (parent != '.') tree.ensureDirectory(parent);
-      artifacts.native.restore(tree.fd, target, tree.stageFd, p.basename(staged));
+      artifacts.native.restore(
+        tree.fd,
+        target,
+        tree.stageFd,
+        p.basename(staged),
+      );
       tree.own(target);
       artifacts.consumed(staged);
       manifest.operations.remove(op.id);
@@ -127,20 +133,36 @@ class Evictions {
     }
   }
 
-  /// Whether the quarantined [staged] bytes differ from the version this
-  /// eviction proved in the cloud (unknown counts as changed).
-  bool _changed(Operation op, String staged) {
-    if (op.hash == null) return true;
+  /// Unlinks the quarantined [staged] bytes only while they are still the
+  /// version this eviction proved in the cloud (spec #62 fix round 2): under
+  /// the release guard, so a save that lands between the comparison and the
+  /// unlink breaks the guard and the bytes stay. False (nothing unlinked)
+  /// when they differ, are unknown, or the guard broke: a changed
+  /// quarantine.
+  bool _releaseUnchanged(Operation op, String staged) {
+    if (op.hash == null) return false;
+    final native = artifacts.native;
+    final name = p.basename(staged);
+    int? fd;
     try {
-      return tree.native.copyAndHash(
-            tree.stageFd,
-            p.basename(staged),
-            null,
-            purpose: 'eviction',
-          ) !=
-          op.hash;
-    } on FileSystemException {
+      final held = info(staged);
+      if (held == null) return false;
+      fd = native.guard(tree.stageFd, name, held, links: held.links);
+      if (native.hash(fd) != op.hash) return false;
+      barrier?.call('before-equal-unlink', op, fd);
+      native.valid(fd);
+      native.unlink(fd, tree.stageFd, name);
       return true;
+    } on FileSystemException {
+      return false;
+    } finally {
+      if (fd != null) {
+        try {
+          native.close(fd);
+        } on FileSystemException {
+          // Already released by the broken guard.
+        }
+      }
     }
   }
 

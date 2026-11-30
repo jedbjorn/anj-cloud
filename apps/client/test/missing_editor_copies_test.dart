@@ -28,17 +28,23 @@ import 'package:path/path.dart' as p;
 import 'fakes.dart';
 import 'test_platform.dart';
 
-const _path = 'Music/example.mp3';
+/// The file under test; one test moves it into a subfolder (restored after).
+var _path = 'Music/example.mp3';
+
+/// The cloud double the fixtures use; one test swaps in [_FolderIdCloud].
+FakeCloud Function() _newCloud = FakeCloud.new;
 const _original = 'anonymous synchronized original';
 const _edit = 'unsynced editor changes';
 
 String _digest(File file) => sha256.convert(file.readAsBytesSync()).toString();
 
 Future<FakeCloud> _cloud() async {
-  final cloud = FakeCloud();
+  final cloud = _newCloud();
   for (final top in phoneFolderNames.keys) {
     await cloud.mkdir(top);
   }
+  final parent = p.posix.dirname(_path);
+  if (!phoneFolderNames.containsKey(parent)) await cloud.mkdir(parent);
   cloud.put(_path, _original);
   return cloud;
 }
@@ -92,6 +98,66 @@ class _Access implements PhoneFolderAccess {
   Future<void> openSettings() async {}
   @override
   Future<void> scan(List<String> paths) async {}
+}
+
+/// A cloud whose folders below the top level carry file IDs that follow a
+/// move, as Nextcloud's do.
+class _FolderIdCloud extends FakeCloud {
+  final folderIds = <String, int>{};
+
+  @override
+  Future<void> mkdir(String path) async {
+    await super.mkdir(path);
+    if (path.contains('/')) {
+      folderIds.putIfAbsent(path, () => 900 + folderIds.length);
+    }
+  }
+
+  @override
+  Future<void> move(String from, String to, {required String etag}) async {
+    await super.move(from, to, etag: etag);
+    if (folderIds.remove(from) case final id?) folderIds[to] = id;
+  }
+
+  @override
+  Future<List<RemoteItem>> snapshot() async => [
+    for (final item in await super.snapshot())
+      if (item.kind == ItemKind.directory && folderIds[item.path] != null)
+        RemoteItem(
+          item.path,
+          item.kind,
+          item.etag,
+          fileId: folderIds[item.path],
+        )
+      else
+        item,
+  ];
+}
+
+/// The Android boundary with an editor copy that cannot be read for now (a
+/// save in progress, a sharing violation).
+class _BusyCopyFs extends AndroidPhoneRootFs {
+  _BusyCopyFs(super.layout, [super.library]);
+  String? blocked;
+  int rejected = 0;
+
+  @override
+  String copyAndHash(
+    int fd,
+    String relative,
+    File? target, {
+    String purpose = 'content',
+  }) {
+    if (relative == blocked && purpose == 'working') {
+      rejected++;
+      throw const FileSystemException(
+        'fixture sharing violation',
+        '',
+        OSError('locked', 32),
+      );
+    }
+    return super.copyAndHash(fd, relative, target, purpose: purpose);
+  }
 }
 
 class _Fixture {
@@ -307,7 +373,7 @@ Future<void> _confirmDismiss(WidgetTester tester) async {
 Future<void> _openDetails(WidgetTester tester) async {
   await tester.tap(
     find.descendant(
-      of: find.byKey(const ValueKey('row:$_path')),
+      of: find.byKey(ValueKey('row:$_path')),
       matching: find.byTooltip('File actions'),
     ),
   );
@@ -986,6 +1052,112 @@ void main() {
     );
   }
 
+  test('cloud move while the edited copy cannot be read: the copy and its '
+      'session are kept and the pass retries; the edit then survives beside '
+      'the new name (spec #62 fix round 2)', () async {
+    await fixture.seed(legacy: true, fromCloud: true, parkFirstCopy: true);
+    fixture.markLegacyReleaseIntents();
+    final store = Manifest(fixture.profile);
+    final routing = _BusyCopyFs(fixture.access.layout, testNativeLibrary);
+    final cloud = await _cloud();
+    final phone = SyncEngine(
+      store,
+      RootTree(
+        Directory(store.setting('root')!),
+        Directory(store.setting('staging')!),
+        routing,
+      ),
+      cloud,
+    );
+    const destination = 'Music/other-name.mp3';
+    final (id, _, staged) = fixture.absent.first;
+    try {
+      fixture.parkedCopy.renameSync(staged.path);
+      staged.writeAsStringSync(_edit, flush: true);
+      routing.blocked = p.basename(staged.path);
+      await cloud.move(_path, destination, etag: cloud.versions[_path]!);
+      await phone.tick();
+      await phone.tick();
+      expect(routing.rejected, greaterThan(0));
+      // Nothing is removed on a read error: the edited copy, its session.
+      expect(staged.readAsStringSync(), _edit);
+      expect(store.operations[id], isNotNull);
+      expect(cloud.files.keys, [destination]);
+      routing.blocked = null;
+      for (var i = 0; i < 3; i++) {
+        await phone.tick();
+      }
+      expect(store.entries.containsKey(_path), isFalse);
+      expect(cloud.files[destination], utf8.encode(_original));
+      final asides = [
+        for (final key in cloud.files.keys)
+          if (key.startsWith('Music/other-name (conflict ')) key,
+      ];
+      expect(asides, hasLength(1));
+      expect(cloud.files[asides.single], utf8.encode(_edit));
+    } finally {
+      phone.close();
+      routing.setPaused(true);
+    }
+  });
+
+  test('cloud rename of the enclosing folder with an active edit on '
+      'unmovable records: a rename for everything in it, the edit survives '
+      'beside the new path (spec #62 fix round 2)', () async {
+    _path = 'Music/Album/example.mp3';
+    _newCloud = _FolderIdCloud.new;
+    addTearDown(() {
+      _path = 'Music/example.mp3';
+      _newCloud = FakeCloud.new;
+    });
+    await fixture.seed(legacy: true, fromCloud: true, parkFirstCopy: true);
+    fixture.markLegacyReleaseIntents();
+    final store = Manifest(fixture.profile);
+    final routing = AndroidPhoneRootFs(
+      fixture.access.layout,
+      testNativeLibrary,
+    );
+    final cloud = await _cloud();
+    expect(store.entries['Music/Album']!.fileId, isNotNull);
+    final phone = SyncEngine(
+      store,
+      RootTree(
+        Directory(store.setting('root')!),
+        Directory(store.setting('staging')!),
+        routing,
+      ),
+      cloud,
+    );
+    final (_, _, staged) = fixture.absent.first;
+    try {
+      fixture.parkedCopy.renameSync(staged.path);
+      staged.writeAsStringSync(_edit, flush: true);
+      await cloud.move(
+        'Music/Album',
+        'Music/Renamed',
+        etag: cloud.versions['Music/Album']!,
+      );
+      for (var i = 0; i < 4; i++) {
+        await phone.tick();
+      }
+      expect(store.entries.containsKey(_path), isFalse);
+      expect(cloud.files['Music/Renamed/example.mp3'], utf8.encode(_original));
+      final asides = [
+        for (final key in cloud.files.keys)
+          if (key.startsWith('Music/Renamed/example (conflict ')) key,
+      ];
+      expect(asides, hasLength(1), reason: cloud.files.keys.join(', '));
+      expect(cloud.files[asides.single], utf8.encode(_edit));
+      expect(
+        File('${fixture.access.base}/${asides.single}').readAsStringSync(),
+        _edit,
+      );
+    } finally {
+      phone.close();
+      routing.setPaused(true);
+    }
+  });
+
   test(
     'diagnostic reports independent relationships without side effects',
     () async {
@@ -1544,7 +1716,7 @@ void main() {
     expect(_attention(tester, _path), isFalse);
     expect(
       find.descendant(
-        of: find.byKey(const ValueKey('badge:$_path')),
+        of: find.byKey(ValueKey('badge:$_path')),
         matching: find.text('Local'),
       ),
       findsOneWidget,
