@@ -77,9 +77,9 @@ void main() {
       }
       expect(File('${tree.root.path}/Music/t0.bin').existsSync(), isFalse);
       expect(stagingOnly(engine), 0);
-      // Updated there, then deleted there: the replaced local version stays
-      // as a recovery copy by design (with its check snapshot), but nothing
-      // of the deleted version does (the review's 'their v2' case).
+      // Updated there, then deleted there: nothing of either version stays
+      // (spec #62: a replacement keeps no copy, a deletion takes its row's
+      // private names).
       cloud.put('Music/t1.bin', 'their v2');
       await engine.tick();
       cloud.remove('Music/t1.bin');
@@ -91,10 +91,7 @@ void main() {
           f.readAsStringSync(),
       ];
       expect(kept, isNot(contains('their v2')));
-      if (!fs.hardLinks) {
-        // Android: only those two copies of version 1, nothing else.
-        expect(stagingOnly(engine), 2 * size);
-      }
+      expect(stagingOnly(engine), 0);
       expect(engine.message, 'Reconciled.');
     } finally {
       engine.close();
