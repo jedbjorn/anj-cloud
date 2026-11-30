@@ -19,6 +19,12 @@ end on one Windows 10 machine with test builds (see [Windows](clients.md#windows
 A device whose app was built without your key shows no update notices at all. Updates wait for pending uploads
 and for files being edited; the person chooses **Update now** or **Later**.
 
+Desktop apps check your gateway when they start (without waiting for the first sync, however large the
+library), every 6 hours, and when the person chooses **Check for updates** in the app menu. That menu item
+always says what happened: checking, up to date (with the installed version), a newer version downloading
+(then **Update available**), could not check (the reason is its tooltip), or **Update could not be verified**;
+it also brings back an offer dismissed with **Later**. Android has the same menu item.
+
 ## Create your keys (once)
 
 ```bash

@@ -131,8 +131,13 @@ storage-sensitive suites against the host build of the Android boundary
 | `TransferPolicy` (A7 hook) | `NetworkSettingPolicy`: A4's Wi-Fi-only setting, passed in `mobile_main.dart`; only the update download asks it, checks run on any network (R3) |
 
 The in-app updater (`lib/core/update/`, spec #28 A7) asks the G1 feed
-through the worker (`releaseCheck`, `releaseDownload`: beside passes, not
-in the command queue, outside the pause gate) over the device certificate.
+through the worker (`releaseCheck`, `releaseDownload`: answered from the
+worker's input listener beside passes and the command queue, like `fetch`,
+outside the pause gate; a stopping worker answers at once that it cannot;
+SC-235) over the device certificate. The desktop updater
+(`DesktopUpdater`) checks when the feed becomes ready, every 6 hours, and on
+the app menu's **Check for updates** (`check(manual: true)`, shown only while
+the updater is enabled), which reports every outcome in its status line.
 The download lands in `<cache>/anj-updates/`, is hashed while it streams and
 is checked against the installed app (package, signer, versionCode) before
 Android is asked anything; any failure removes it and shows the reason.

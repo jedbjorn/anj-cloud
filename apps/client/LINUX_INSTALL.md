@@ -223,10 +223,12 @@ Spec #37 U-linux, decision #159. A release built from a commit whose
 and started by the installed manager, updates itself from the household
 server:
 
-1. At start (once the device is paired and the server answers) and every 6
-   hours, the app asks `GET /v1/client/releases/linux-x86_64` over its device
-   certificate. A release that is not newer than the running one (its
-   receipt's `version_code`) is ignored.
+1. At start (once the device is paired and sync is running), every 6 hours,
+   and when you choose **Check for updates** in the app menu, the app asks
+   `GET /v1/client/releases/linux-x86_64` over its device certificate. The
+   start-up check does not wait for the first sync pass, however long that
+   takes. A release that is not newer than the running one (its receipt's
+   `version_code`) is ignored.
 2. Before downloading, it verifies the manifest's Ed25519 signature against
    the public key **built into the running app**, the key id, the target and
    the version code. It then downloads the package in the background into the
@@ -234,7 +236,7 @@ server:
    streams) and has the installed manager check the exact files
    (`anj-cloud apply-update … --check`).
 3. One notice: **Update available (version X) — Update now / Later**. Later
-   hides it until the next 6-hourly check. When the server's manifest has a
+   hides it until the next 6-hourly check or the next **Check for updates**. When the server's manifest has a
    `min_client_version_code` above this version, the notice and status say
    **Update required**; sync keeps working.
 4. **Update now** waits while files are syncing or a Finish editing is still
@@ -248,6 +250,17 @@ server:
    with its window shown (`anj-cloud run --detach`, through the stable command,
    so the new manager launches the new release). The app shows **Updated to
    version X** once.
+
+**Check for updates** (app menu, shown only in a build that updates itself;
+disabled while a check or download runs and while an update waits or
+installs) runs the same check and always answers in the status line:
+**Checking for updates…**, **AnJ Cloud is up to date. Installed version X.**,
+**Downloading update (version X)…** (then the notice), **Could not check for
+updates** or **The update could not be downloaded** (the reason is the
+tooltip), **Update could not be verified**, or why it cannot ask: **Pair this
+device to check for updates.** / **Sync is not running: check for updates
+again once it has started.** The automatic checks stay silent when the server
+cannot be reached.
 
 Any failed check discards the download, installs nothing and shows only
 **Update could not be verified** in the status (the reason is its tooltip and

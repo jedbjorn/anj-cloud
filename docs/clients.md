@@ -179,6 +179,10 @@ commit), and your gateway serves a newer `windows-x64` release signed with that 
 [updates and signing](updates-and-signing.md)). A build without a release key or version shows no update
 notices and is updated by hand.
 
+Like the other desktops, the app checks at start, every 6 hours and when you choose **Check for updates** in the
+app menu, which always answers in the status line (up to date with the installed version, downloading, could not
+check with the reason as tooltip, or could not be verified) and brings back an offer you dismissed with **Later**.
+
 On **Update now** the app quits and hands the download to the installed manager (`apply-update`). The manager
 verifies the signature, size and SHA-256 again with the key inside the installed release, waits for the app to
 have quit, installs the new release beside the old one and starts the app, which then shows **Updated to
