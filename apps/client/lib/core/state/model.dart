@@ -729,8 +729,13 @@ String sizeLabel(int bytes) {
   return '$bytes bytes';
 }
 
-/// The upload size limit of gateways that do not report one (SC-028).
+/// The upload size limit of gateways that have never reported one (SC-028):
+/// a limit a gateway advertised is remembered in the profile under
+/// [uploadLimitSetting] and used instead (spec #61).
 const assumedUploadLimit = 64 * 1024 * 1024;
+
+/// The profile setting holding the last upload limit the gateway advertised.
+const uploadLimitSetting = 'uploadLimit';
 
 /// The server refused a file for its size: an HTTP 413, or the local check
 /// against the limit the server reported. Never retried automatically.
