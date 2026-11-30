@@ -177,14 +177,28 @@ void main() {
     busy = ValueNotifier(0);
   });
 
-  // Real (if short) waits, not only event-loop turns: the download and the
-  // manager check write files, which take wall-clock time on APFS
-  // (mac-test) where a few zero-delay turns were enough on the VM host.
+  // A short real wait, for showing that nothing (more) happens. Never used
+  // to wait for work to finish: see [until].
   Future<void> settle() async {
     for (var i = 0; i < 20; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
   }
+
+  // Waits for a state the updater reaches by itself (the start-up check, a
+  // download, the manager check: real file I/O, slow on a busy CI runner or
+  // APFS), with a generous bound and a clear failure.
+  Future<void> until(bool Function() condition, String what) async {
+    final limit = DateTime.now().add(const Duration(seconds: 10));
+    while (!condition()) {
+      if (DateTime.now().isAfter(limit)) fail('Not reached within 10 s: $what');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  }
+
+  /// The start-up check (and any download and manager check) has ended.
+  Future<void> idle(DesktopUpdater update) =>
+      until(() => !update.busy, 'the check, download and manager check end');
 
   List<String> staged() => updates.existsSync()
       ? (updates.listSync().map((e) => e.path.split('/').last).toList()..sort())
@@ -208,7 +222,7 @@ void main() {
     feed.served = await signed(11);
     final update = updater();
     await update.start();
-    await settle();
+    await idle(update);
     expect(update.phase, DesktopUpdatePhase.ready);
     expect(update.notice, 'Update available (version 2026.11.05.11)');
     expect(update.status, isNull);
@@ -241,7 +255,7 @@ void main() {
         feed = FakeFeed()..served = manifest;
         final update = updater();
         await update.start();
-        await settle();
+        await idle(update);
         expect(update.phase, DesktopUpdatePhase.idle, reason: name);
         expect(update.status, DesktopUpdater.verifyFailed, reason: name);
         expect(update.detail, isNotEmpty);
@@ -252,7 +266,7 @@ void main() {
       feed = FakeFeed()..served = await signed(10);
       final same = updater();
       await same.start();
-      await settle();
+      await idle(same);
       expect(
         (same.phase, same.status, feed.downloads),
         (DesktopUpdatePhase.idle, null, 0),
@@ -267,7 +281,7 @@ void main() {
       feed.downloadError = const ReleaseRefused('checksum differs');
       final refused = updater();
       await refused.start();
-      await settle();
+      await idle(refused);
       expect(
         (refused.status, refused.detail),
         (DesktopUpdater.verifyFailed, 'checksum differs'),
@@ -280,7 +294,7 @@ void main() {
       );
       final manager = updater();
       await manager.start();
-      await settle();
+      await idle(manager);
       expect(manager.status, DesktopUpdater.verifyFailed);
       expect(manager.phase, DesktopUpdatePhase.idle);
       expect(staged(), isEmpty);
@@ -291,7 +305,7 @@ void main() {
     feed.checkError = const CloudFailure('offline');
     final offline = updater();
     await offline.start();
-    await settle();
+    await idle(offline);
     expect((offline.phase, offline.status), (DesktopUpdatePhase.idle, null));
     feed
       ..checkError = null
@@ -309,7 +323,7 @@ void main() {
     feed.served = await signed(11);
     final update = updater();
     await update.start();
-    await settle();
+    await idle(update);
     update.later();
     expect(update.notice, isNull);
     await update.check();
@@ -325,7 +339,7 @@ void main() {
       feed.served = await signed(11);
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       blocking = 'files finish syncing';
       final done = update.updateNow();
       await settle();
@@ -350,7 +364,7 @@ void main() {
     feed.served = await signed(11);
     final update = updater();
     await update.start();
-    await settle();
+    await idle(update);
     // Installing: the answer (a newer release, even) arrives after the hand-over.
     feed.gate = Completer<void>();
     final inFlight = update.check(scheduled: true);
@@ -372,7 +386,7 @@ void main() {
     port.calls.clear();
     final waiting = updater();
     await waiting.start();
-    await settle();
+    await idle(waiting);
     feed.gate = Completer<void>();
     final pending = waiting.check(scheduled: true);
     await settle();
@@ -398,7 +412,7 @@ void main() {
       feed.served = await signed(11);
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       blocking = 'files finish syncing';
       final done = update.updateNow();
       await settle();
@@ -444,12 +458,12 @@ void main() {
     feed.served = await signed(11, floor: 11);
     final update = updater();
     await update.start();
-    await settle();
+    await idle(update);
     expect(update.notice, 'Update required (version 2026.11.05.11)');
     feed.downloadError = const CloudFailure('offline');
     final waiting = updater();
     await waiting.start();
-    await settle();
+    await idle(waiting);
     expect((waiting.notice, waiting.status), (null, 'Update required'));
   });
 
@@ -459,7 +473,7 @@ void main() {
       feed.served = await signed(11);
       update = updater();
       await update.start();
-      await settle();
+      await idle(update);
     });
     await tester.pumpWidget(
       MaterialApp(
@@ -482,7 +496,7 @@ void main() {
     await tester.pump();
     await tester.runAsync(() async {
       await tester.tap(find.byKey(const ValueKey('update-now')));
-      await settle();
+      await until(() => events.isNotEmpty, 'Update now hands over and quits');
     });
     await tester.pump();
     expect(events, ['quit']);
@@ -498,7 +512,7 @@ void main() {
       () async {
         final update = updater();
         await update.start();
-        await settle();
+        await idle(update);
         expect((update.status, update.busy), (null, false));
         feed
           ..served = await signed(11)
@@ -507,8 +521,10 @@ void main() {
         final done = update.check(manual: true);
         expect((update.status, update.busy), (DesktopUpdater.checking, true));
         feed.gate!.complete();
-        await settle();
-        expect(update.phase, DesktopUpdatePhase.downloading);
+        await until(
+          () => update.phase == DesktopUpdatePhase.downloading,
+          'the download begins',
+        );
         expect(update.status, 'Downloading update (version 2026.11.05.11)…');
         expect(update.busy, isTrue);
         feed.downloadGate!.complete();
@@ -522,7 +538,7 @@ void main() {
     test('nothing newer: up to date with the installed version', () async {
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       await update.check(manual: true);
       expect(update.status, upToDate);
       expect(update.notice, isNull);
@@ -536,7 +552,7 @@ void main() {
     test('a failing feed: could not check, with the reason', () async {
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       feed.checkError = const CloudFailure(
         'The server did not answer in time.',
       );
@@ -553,7 +569,7 @@ void main() {
     test('a failing download and a refused release are reported', () async {
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       feed
         ..served = await signed(11)
         ..downloadError = const CloudFailure('The download was cut off.');
@@ -575,14 +591,18 @@ void main() {
         ..downloadGate = Completer<void>();
       final update = updater();
       await update.start();
-      await settle();
-      expect(update.phase, DesktopUpdatePhase.downloading);
+      await until(
+        () => update.phase == DesktopUpdatePhase.downloading,
+        'the start-up download begins',
+      );
       expect((update.status, update.busy), (null, true));
       await update.check(manual: true);
       expect(update.status, 'Downloading update (version 2026.11.05.11)…');
       feed.downloadGate!.complete();
-      await settle();
-      expect(update.phase, DesktopUpdatePhase.ready);
+      await until(
+        () => update.phase == DesktopUpdatePhase.ready,
+        'the download and manager check end',
+      );
       expect(update.notice, 'Update available (version 2026.11.05.11)');
       expect(update.status, isNull);
       expect(feed.downloads, 1);
@@ -592,7 +612,7 @@ void main() {
       feed.served = await signed(11);
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       update.later();
       expect(update.notice, isNull);
       await update.check(manual: true);
@@ -604,7 +624,7 @@ void main() {
     test('a check already running reports to the user', () async {
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       feed.gate = Completer<void>();
       final automatic = update.check();
       expect((update.status, update.busy), (null, true));
@@ -618,7 +638,7 @@ void main() {
     test('not paired or sync not running: says why', () async {
       final update = updater();
       await update.start();
-      await settle();
+      await idle(update);
       feed.ready = false;
       await update.check(manual: true);
       expect(update.status, DesktopUpdater.pairFirst);
@@ -654,12 +674,28 @@ void main() {
 
       // The download and the manager check write real files: real time,
       // pumped in turns so continuations in the test zone run too.
-      Future<void> drain(WidgetTester tester) async {
-        for (var i = 0; i < 20; i++) {
+      // Real time and pumps in turns, until [condition] holds (10 s bound):
+      // the check, the download and the manager check do real file I/O, and
+      // their continuations run in the test zone.
+      Future<void> drain(
+        WidgetTester tester,
+        bool Function() condition,
+        String what,
+      ) async {
+        final limit = DateTime.now().add(const Duration(seconds: 10));
+        while (true) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 5)),
           );
           await tester.pump();
+          if (condition()) {
+            // The frame that shows it.
+            await tester.pump();
+            return;
+          }
+          if (DateTime.now().isAfter(limit)) {
+            fail('Not reached within 10 s: $what');
+          }
         }
       }
 
@@ -698,7 +734,7 @@ void main() {
         final update = updater();
         await tester.runAsync(() async {
           await update.start();
-          await settle();
+          await idle(update);
         });
         await tester.pumpWidget(
           CloudApp(controller: controller, updater: update),
@@ -726,7 +762,11 @@ void main() {
         feed.checkError = const CloudFailure('offline');
         feed.gate!.complete();
         feed.gate = null;
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.status == DesktopUpdater.checkFailed,
+          'the failed check',
+        );
         expect(status(tester), DesktopUpdater.checkFailed);
         expect(
           find.byWidgetPredicate((w) => w is Tooltip && w.message == 'offline'),
@@ -739,14 +779,22 @@ void main() {
           ..served = await tester.runAsync(() => signed(11))
           ..downloadGate = Completer<void>();
         await choose(tester);
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.phase == DesktopUpdatePhase.downloading,
+          'the download begins',
+        );
         expect(status(tester), 'Downloading update (version 2026.11.05.11)…');
         await openMenu(tester);
         expect(enabled(tester), isFalse);
         await tester.tapAt(Offset.zero);
         await tester.pumpAndSettle();
         feed.downloadGate!.complete();
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.phase == DesktopUpdatePhase.ready,
+          'the download and manager check end',
+        );
         expect(find.byKey(const ValueKey('update-status')), findsNothing);
         expect(
           find.text('Update available (version 2026.11.05.11)'),
@@ -758,7 +806,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('update-notice')), findsNothing);
         await choose(tester);
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.notice != null && !update.busy,
+          'the manual check ends',
+        );
         expect(find.byKey(const ValueKey('update-notice')), findsOneWidget);
 
         // Waiting to install: disabled.
@@ -780,7 +832,7 @@ void main() {
         final update = updater();
         await tester.runAsync(() async {
           await update.start();
-          await settle();
+          await idle(update);
         });
         await tester.pumpWidget(
           CloudApp(controller: controller, updater: update),
@@ -789,7 +841,11 @@ void main() {
           ..served = await tester.runAsync(() => signed(11))
           ..downloadError = const CloudFailure('The download was cut off.');
         await choose(tester);
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.status == DesktopUpdater.downloadFailed,
+          'the failed download',
+        );
         expect(status(tester), DesktopUpdater.downloadFailed);
         feed
           ..downloadError = null
@@ -797,7 +853,11 @@ void main() {
             () => signed(12, keyId: '0123456789abcdef'),
           );
         await choose(tester);
-        await drain(tester);
+        await drain(
+          tester,
+          () => update.status == DesktopUpdater.verifyFailed,
+          'the refused release',
+        );
         expect(status(tester), DesktopUpdater.verifyFailed);
 
         feed.ready = false;
