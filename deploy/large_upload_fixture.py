@@ -399,7 +399,7 @@ class Fixture:
         """A saved limit as an older gateway left it: the value, and the one-time raise not yet considered."""
         code = ("import sys\nfrom access.registry import Registry\nr=Registry('/var/lib/anj')\n"
                 "r.set_setting('upload_limit_bytes', int(sys.argv[1]))\n"
-                "with r.db:\n r.db.execute(\"DELETE FROM settings WHERE key='upload_limit_raised_250'\")\n")
+                "with r.db:\n r.db.execute(\"DELETE FROM settings WHERE key IN ('upload_limit_raised_250','upload_limit_v2_bytes')\")\n")
         await asyncio.to_thread(self.stack.compose, "exec", "-T", "access", "python", "-c", code, str(value))
 
     def gateway_log(self, since):

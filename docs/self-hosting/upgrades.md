@@ -111,6 +111,13 @@ Check `anj-cloud-setup status` and read `/var/log/anj-cloud-setup/upgrade-<UTC>.
 > retries). A limit saved in the console is kept, except exactly 64 MiB, the old default and maximum, which the
 > gateway raises to 250 MiB once on its first start (one `upload-limit-raised` line in its log). Uploads no
 > longer hold other devices' changes while they arrive. Larger files keep "Too large for the server".
+> If you set `ANJ_STAGING_BYTES` yourself, the gateway still starts: when that budget cannot hold one upload at
+> the limit plus 32 MiB, it uses the largest limit that fits (budget − 32 MiB), shows and advertises that, keeps
+> your saved limit unchanged, and writes one `upload-limit-capped` line at each start (with a 64 MiB saved
+> limit and a budget under 282 MiB it first writes `upload-limit-kept` and stays at 64 MiB or less). The one case
+> that refuses to start is a budget under 33 MiB (34603008 bytes); the error names `ANJ_STAGING_BYTES` and that
+> value. A rollback to the previous release works with its own settings: this release keeps the value the
+> previous one reads at 64 MiB or less, so after a rollback uploads are limited to 64 MiB until you upgrade again.
 
 > **Data migrations are not reversible by a release rollback.** A newer Nextcloud image or gateway registry
 > migration can make data incompatible with the previous release. Neither automatic fallback nor

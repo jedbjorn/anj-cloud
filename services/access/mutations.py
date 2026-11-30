@@ -126,10 +126,21 @@ class Mutations:
         # A limit set at runtime by the owner console (spec #27) is persisted in the registry and
         # wins over the startup environment, which stays the default until one is set.
         self.capacity = int(os.environ.get("ANJ_STAGING_BYTES", STAGING_DEFAULT))
-        stored = self.raise_previous_limit(gateway.registry.setting(self.LIMIT_SETTING))
+        # Only a budget that cannot hold even the smallest limit refuses to start: every budget the
+        # previous gateway started with holds at least that (review finding 1).
+        if self.capacity < UPLOAD_LIMIT_MIN + STAGING_FLOOR:
+            raise ValueError("ANJ_STAGING_BYTES must be at least %d (1 MiB uploads plus the 32 MiB staging floor)"
+                             % (UPLOAD_LIMIT_MIN + STAGING_FLOOR))
+        stored = self.raise_previous_limit(self.saved_limit())
         self.limit = int(stored) if stored is not None else int(os.environ.get("ANJ_MAX_TRANSFER_BYTES", UPLOAD_LIMIT))
-        if self.limit <= 0 or self.capacity < self.limit + STAGING_FLOOR:
+        if self.limit <= 0:
             raise ValueError("Invalid development staging budget")
+        if self.limit + STAGING_FLOOR > self.capacity:
+            # A budget too small for one upload at this limit: serve the largest limit it holds, and
+            # leave the owner's saved value as it is (one line per start).
+            applied = self.capacity - STAGING_FLOOR
+            self.note({"event": "upload-limit-capped", "saved_bytes": self.limit, "applied_bytes": applied, "staging_bytes": self.capacity})
+            self.limit = applied
         # Bytes reserved by uploads in progress (declared length plus STAGING_FLOOR each), and how
         # many of them are still receiving their body outside the lock.
         self.reserved = 0
@@ -142,9 +153,28 @@ class Mutations:
         for path in self.directory.glob("stage-*"):
             path.unlink()
 
-    LIMIT_SETTING = "upload_limit_bytes"
+    # This version's saved limit (up to 250 MiB). The previous gateway reads PREVIOUS_LIMIT_SETTING
+    # and refuses to start when it exceeds its budget, so that key only ever holds a value it accepts:
+    # the limit, at most UPLOAD_LIMIT_PREVIOUS (review finding 2, rollback).
+    LIMIT_SETTING = "upload_limit_v2_bytes"
+    PREVIOUS_LIMIT_SETTING = "upload_limit_bytes"
     # Set once the one-time raise of the previous 64 MiB limit has been considered (decision #210).
     RAISED_SETTING = "upload_limit_raised_250"
+
+    def saved_limit(self):
+        """The owner's saved limit as a string, or None. This version's key wins while the previous
+        gateway's key still holds the value written beside it; if the previous gateway changed its
+        key after a rollback, that later choice wins."""
+        registry = self.gateway.registry
+        current, previous = registry.setting(self.LIMIT_SETTING), registry.setting(self.PREVIOUS_LIMIT_SETTING)
+        if current is not None and previous == str(min(int(current), UPLOAD_LIMIT_PREVIOUS)):
+            return current
+        return previous
+
+    def save_limit(self, value):
+        registry = self.gateway.registry
+        registry.set_setting(self.LIMIT_SETTING, value)
+        registry.set_setting(self.PREVIOUS_LIMIT_SETTING, min(value, UPLOAD_LIMIT_PREVIOUS))
 
     def raise_previous_limit(self, stored):
         """The saved limit after the one-time upgrade (spec #61 Limit and Configuration 3).
@@ -159,7 +189,7 @@ class Mutations:
         if stored == str(UPLOAD_LIMIT_PREVIOUS):
             raised = UPLOAD_LIMIT + STAGING_FLOOR <= self.capacity
             if raised:
-                registry.set_setting(self.LIMIT_SETTING, UPLOAD_LIMIT)
+                self.save_limit(UPLOAD_LIMIT)
                 stored = str(UPLOAD_LIMIT)
             self.note({"event": "upload-limit-raised" if raised else "upload-limit-kept", "from_bytes": UPLOAD_LIMIT_PREVIOUS,
                        "to_bytes": UPLOAD_LIMIT if raised else UPLOAD_LIMIT_PREVIOUS, "staging_bytes": self.capacity})
@@ -174,6 +204,9 @@ class Mutations:
             events.emit({"time": iso(events.clock()), **record})
         elif record["event"] == "upload-limit-raised":
             log.info("Upload limit raised from %s to %s (decision #210)", size_label(record["from_bytes"]), size_label(record["to_bytes"]))
+        elif record["event"] == "upload-limit-capped":
+            log.warning("Upload limit %s applied: the staging budget (%s) cannot hold a %s upload",
+                        size_label(record["applied_bytes"]), size_label(record["staging_bytes"]), size_label(record["saved_bytes"]))
         else:
             log.warning("Upload limit stays %s: the staging budget (%s) cannot hold a %s upload",
                         size_label(record["from_bytes"]), size_label(record["staging_bytes"]), size_label(UPLOAD_LIMIT))
@@ -190,7 +223,7 @@ class Mutations:
             raise Rejection("Above %d MiB needs chunked uploads (Feature #6)" % (UPLOAD_LIMIT_MAX // MIB))
         if value + STAGING_FLOOR > self.capacity:
             raise Rejection("Upload limit exceeds the staging budget")
-        self.gateway.registry.set_setting(self.LIMIT_SETTING, value)
+        self.save_limit(value)
         self.limit = value
         return value
 
@@ -254,6 +287,15 @@ class Mutations:
             raise
         finally:
             self.receiving -= 1
+
+    def ready_to_stage(self):
+        """Admission of an upload's body (review finding 3). A `dispatched` fence while the write lock
+        is held is a commit in flight, cleared when its backend answers: the upload stages its body
+        and waits its turn, as writes did before (its commit re-checks `ready`). Without a holder the
+        fence is an interrupted commit, and maintenance is maintenance: both still refuse."""
+        if self.lock.locked() and self.gateway.registry.fence_state() == "dispatched":
+            return
+        self.ready()
 
     def ready(self):
         if not self.gateway.registry.mutation_ready():
@@ -385,7 +427,7 @@ class Mutations:
                 # Admit and receive (spec #61): the body arrives without the write lock, so a long
                 # upload never holds another device's writes. Nothing it does is visible until the
                 # commit below, which takes the lock for the checks and the send to the backend.
-                self.ready()
+                self.ready_to_stage()
                 gateway.registry.admit(device["fingerprint"], device["certificate_id"])
                 # The gateway refuses a missing or oversized length before queueing
                 # (Gateway.dav); this repeats the check for any other caller.

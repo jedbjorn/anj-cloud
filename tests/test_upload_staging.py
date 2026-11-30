@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from services.access.mutations import STAGING_FLOOR, STAGING_RETRY_AFTER, Mutations
-from services.access.protocol import UPLOAD_LIMIT, UPLOAD_LIMIT_MAX, UPLOAD_LIMIT_PREVIOUS
+from services.access.protocol import UPLOAD_LIMIT, UPLOAD_LIMIT_MAX, UPLOAD_LIMIT_MIN, UPLOAD_LIMIT_PREVIOUS, Rejection
 from services.access.registry import Registry
 from services.access.server import Gateway, safe_errors
 
@@ -280,6 +280,32 @@ class StagingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], self.backend.calls)
         self.assert_released()
 
+    async def test_an_upload_during_another_commit_stages_and_waits_its_turn(self):
+        # Review finding 3: the `dispatched` fence of a commit in flight is not a recovery state.
+        await self.mutations.lock.acquire()
+        self.registry.mutation_begin(self.device["id"], "Documents/large.bin")     # a commit in flight
+        try:
+            payload = os.urandom(4096)
+            put = asyncio.create_task(self.client.put("/dav/Documents/small.bin", data=payload, headers={"If-None-Match": "*"}))
+            await self.until(lambda: self.mutations.tasks and self.mutations.receiving == 0 and self.mutations.reserved,
+                             "the second upload is admitted and received while the first commits")
+            await asyncio.sleep(0.05)
+            self.assertFalse(put.done(), "it waits for its turn to commit")
+        finally:
+            self.registry.mutation_finish()
+            self.mutations.lock.release()
+        self.assertEqual(201, (await put).status)
+        self.assertEqual(payload, self.backend.files["Documents/small.bin"])
+        self.assert_released()
+
+    async def test_an_interrupted_commit_still_refuses_uploads_for_recovery(self):
+        self.registry.mutation_begin(self.device["id"], "Documents/lost.bin")      # no holder: interrupted
+        raw = await self.raw_put("Documents/after.bin", 4096)
+        self.assertTrue(raw.startswith(b"HTTP/1.1 503 "), raw[:40])
+        self.assertIn(b"Writes require scoped operator recovery", raw)
+        self.assertEqual([], self.backend.calls)
+        self.assert_released()
+
     # Cleanup on every exit path ---------------------------------------------------------------
 
     async def test_a_disconnect_mid_body_deletes_the_file_and_releases_the_reservation(self):
@@ -362,10 +388,10 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(UPLOAD_LIMIT_MAX, UPLOAD_LIMIT)
         self.assertLessEqual(2 * (UPLOAD_LIMIT + STAGING_FLOOR), mutations.capacity)
 
-    def test_a_budget_that_cannot_hold_one_upload_at_the_limit_refuses_to_start(self):
-        with self.assertRaises(ValueError):
-            self.start({"ANJ_MAX_TRANSFER_BYTES": str(250 * MIB), "ANJ_STAGING_BYTES": str(250 * MIB)})
-        self.start({"ANJ_MAX_TRANSFER_BYTES": str(250 * MIB), "ANJ_STAGING_BYTES": str(250 * MIB + STAGING_FLOOR)})
+    def test_a_budget_that_cannot_hold_one_upload_at_the_limit_serves_the_largest_limit_it_holds(self):
+        environment = {"ANJ_MAX_TRANSFER_BYTES": str(250 * MIB)}
+        self.assertEqual(250 * MIB - STAGING_FLOOR, self.start({**environment, "ANJ_STAGING_BYTES": str(250 * MIB)}).limit)
+        self.assertEqual(250 * MIB, self.start({**environment, "ANJ_STAGING_BYTES": str(250 * MIB + STAGING_FLOOR)}).limit)
 
     def test_startup_removes_leftover_staging_files(self):
         directory = self.start().directory
@@ -379,20 +405,21 @@ class StartupTests(unittest.TestCase):
         self.assertEqual((0, 0), (mutations.reserved, mutations.receiving))
 
     def test_a_saved_64_mib_limit_is_raised_once_with_one_log_line(self):
-        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.registry.set_setting(Mutations.PREVIOUS_LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
         with self.assertLogs("services.access.mutations", logging.INFO) as logs:
             self.assertEqual(250 * MIB, self.start().limit)
         self.assertEqual(["INFO:services.access.mutations:Upload limit raised from 64 MB to 250 MB (decision #210)"], logs.output)
         self.assertEqual(str(250 * MIB), self.registry.setting(Mutations.LIMIT_SETTING))
+        self.assertEqual(str(64 * MIB), self.registry.setting(Mutations.PREVIOUS_LIMIT_SETTING), "what the previous gateway reads")
         # The owner may choose 64 MiB again afterwards; that choice stays across restarts.
-        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.start().set_limit(UPLOAD_LIMIT_PREVIOUS)
         with self.assertNoLogs("services.access.mutations", logging.INFO):
             self.assertEqual(64 * MIB, self.start().limit)
 
     def test_the_raise_is_one_event_line_on_the_gateway_log(self):
         records = []
         self.gateway.events = SimpleNamespace(emit=records.append, clock=lambda: 0)
-        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.registry.set_setting(Mutations.PREVIOUS_LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
         self.assertEqual(250 * MIB, self.start().limit)
         self.assertEqual([{"time": "1970-01-01T00:00:00.000Z", "event": "upload-limit-raised", "from_bytes": 64 * MIB,
                            "to_bytes": 250 * MIB, "staging_bytes": 600 * MIB}], records)
@@ -400,25 +427,125 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(1, len(records), "once")
 
     def test_any_other_saved_limit_stays(self):
-        self.registry.set_setting(Mutations.LIMIT_SETTING, 32 * MIB)
+        self.registry.set_setting(Mutations.PREVIOUS_LIMIT_SETTING, 32 * MIB)
         with self.assertNoLogs("services.access.mutations", logging.INFO):
             self.assertEqual(32 * MIB, self.start({"ANJ_MAX_TRANSFER_BYTES": str(250 * MIB)}).limit)
-        self.assertEqual(str(32 * MIB), self.registry.setting(Mutations.LIMIT_SETTING))
-        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.assertEqual(str(32 * MIB), self.registry.setting(Mutations.PREVIOUS_LIMIT_SETTING))
+        self.registry.set_setting(Mutations.PREVIOUS_LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
         self.assertEqual(64 * MIB, self.start().limit, "the raise is considered once per registry")
 
     def test_a_fresh_install_starts_at_250_mib(self):
         self.assertIsNone(self.registry.setting(Mutations.LIMIT_SETTING))
         self.assertEqual(250 * MIB, self.start().limit)
         self.assertIsNone(self.registry.setting(Mutations.LIMIT_SETTING), "the default is not written as a choice")
+        self.assertIsNone(self.registry.setting(Mutations.PREVIOUS_LIMIT_SETTING))
 
     def test_a_staging_budget_too_small_for_250_mib_keeps_64_mib(self):
-        self.registry.set_setting(Mutations.LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
+        self.registry.set_setting(Mutations.PREVIOUS_LIMIT_SETTING, UPLOAD_LIMIT_PREVIOUS)
         with self.assertLogs("services.access.mutations", logging.WARNING) as logs:
             mutations = self.start({"ANJ_STAGING_BYTES": str(128 * MIB)})
         self.assertEqual(64 * MIB, mutations.limit)
         self.assertEqual(1, len(logs.output))
         self.assertIn("staging budget", logs.output[0])
+
+
+# The registry key the previous gateway (origin/main 20c86586) reads its limit from.
+PREVIOUS_KEY = "upload_limit_bytes"
+
+
+def previous_gateway_starts(registry, environment):
+    """The previous gateway's startup validation, transcribed from 20c86586
+    services/access/mutations.py:115-120 (UPLOAD_LIMIT was 64 MiB, the budget default 128 MiB).
+    Returns the limit it would serve; raises ValueError where it would refuse to start."""
+    stored = registry.setting(PREVIOUS_KEY)
+    limit = int(stored) if stored is not None else int(environment.get("ANJ_MAX_TRANSFER_BYTES", 64 * MIB))
+    capacity = int(environment.get("ANJ_STAGING_BYTES", 128 * MIB))
+    if limit <= 0 or capacity < limit:
+        raise ValueError("Invalid development staging budget")
+    return limit
+
+
+class UpgradeAndRollbackTests(unittest.TestCase):
+    """Review findings 1 and 2: a configuration that started the previous gateway starts this one,
+    and the previous gateway starts against a registry this one has used."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.registry = Registry(self.temporary.name)
+        self.records = []
+        self.gateway = SimpleNamespace(registry=self.registry, throttle=0,
+                                       events=SimpleNamespace(emit=self.records.append, clock=lambda: 0))
+
+    def tearDown(self):
+        self.registry.db.close()
+        self.temporary.cleanup()
+
+    def start(self, environment=None):
+        with patch.dict(os.environ, environment or {}, clear=True):
+            return Mutations(self.gateway)
+
+    def events(self):
+        return [{key: value for key, value in record.items() if key != "time"} for record in self.records]
+
+    def test_an_80_mib_budget_that_started_the_previous_gateway_starts_at_the_largest_limit_it_holds(self):
+        budget = {"ANJ_STAGING_BYTES": str(80 * MIB)}
+        self.registry.set_setting(PREVIOUS_KEY, 64 * MIB)
+        self.assertEqual(64 * MIB, previous_gateway_starts(self.registry, budget))
+        mutations = self.start(budget)
+        self.assertEqual(80 * MIB - STAGING_FLOOR, mutations.limit, "budget - 32 MiB is applied and advertised")
+        self.assertEqual([{"event": "upload-limit-kept", "from_bytes": 64 * MIB, "to_bytes": 64 * MIB, "staging_bytes": 80 * MIB},
+                          {"event": "upload-limit-capped", "saved_bytes": 64 * MIB, "applied_bytes": 48 * MIB,
+                           "staging_bytes": 80 * MIB}], self.events())
+        self.assertEqual(str(64 * MIB), self.registry.setting(PREVIOUS_KEY), "the owner's saved value is not rewritten")
+        self.records.clear()
+        self.assertEqual(48 * MIB, self.start(budget).limit)
+        self.assertEqual(["upload-limit-capped"], [record["event"] for record in self.events()], "one line per start")
+        # Setting a limit above what the budget holds is still refused.
+        with self.assertRaises(Rejection):
+            mutations.set_limit(49 * MIB)
+        self.assertEqual(48 * MIB, mutations.set_limit(48 * MIB))
+
+    def test_an_environment_limit_above_the_budget_is_capped_too(self):
+        mutations = self.start({"ANJ_STAGING_BYTES": str(128 * MIB)})        # an old explicit budget, new default limit
+        self.assertEqual(96 * MIB, mutations.limit)
+        self.assertEqual([{"event": "upload-limit-capped", "saved_bytes": 250 * MIB, "applied_bytes": 96 * MIB,
+                           "staging_bytes": 128 * MIB}], self.events())
+
+    def test_only_a_budget_below_the_minimum_limit_plus_the_floor_refuses_to_start(self):
+        self.start({"ANJ_STAGING_BYTES": str(UPLOAD_LIMIT_MIN + STAGING_FLOOR)})
+        with self.assertRaises(ValueError) as caught:
+            self.start({"ANJ_STAGING_BYTES": str(UPLOAD_LIMIT_MIN + STAGING_FLOOR - 1)})
+        self.assertIn("ANJ_STAGING_BYTES", str(caught.exception))
+        self.assertIn(str(UPLOAD_LIMIT_MIN + STAGING_FLOOR), str(caught.exception))
+
+    def test_the_previous_gateway_starts_after_the_one_time_raise(self):
+        self.registry.set_setting(PREVIOUS_KEY, 64 * MIB)
+        self.assertEqual(250 * MIB, self.start().limit)
+        # Rolled back with its own default configuration (128 MiB budget) or the old production one.
+        for environment in ({}, {"ANJ_MAX_TRANSFER_BYTES": str(64 * MIB), "ANJ_STAGING_BYTES": str(128 * MIB)}):
+            self.assertEqual(64 * MIB, previous_gateway_starts(self.registry, environment))
+        self.assertEqual(250 * MIB, self.start().limit, "forward again: still 250 MiB, no second raise")
+        self.assertEqual(["upload-limit-raised"], [record["event"] for record in self.events()])
+
+    def test_the_previous_gateway_starts_after_the_owner_sets_any_limit(self):
+        mutations = self.start()
+        for value, previous in ((250 * MIB, 64 * MIB), (100 * MIB, 64 * MIB), (64 * MIB, 64 * MIB), (32 * MIB, 32 * MIB)):
+            with self.subTest(value=value):
+                mutations.set_limit(value)
+                self.assertEqual(previous, previous_gateway_starts(self.registry, {}))
+                self.assertEqual(value, self.start().limit, "this version keeps the owner's value")
+
+    def test_a_limit_the_previous_gateway_changed_after_a_rollback_wins_going_forward(self):
+        self.start().set_limit(200 * MIB)
+        self.registry.set_setting(PREVIOUS_KEY, 16 * MIB)                    # the owner, on the previous version
+        self.assertEqual(16 * MIB, self.start().limit)
+        self.assertEqual(16 * MIB, previous_gateway_starts(self.registry, {}))
+
+    def test_an_owner_who_picks_64_mib_after_the_raise_keeps_it(self):
+        self.registry.set_setting(PREVIOUS_KEY, 64 * MIB)
+        self.start().set_limit(64 * MIB)
+        self.assertEqual(64 * MIB, self.start().limit)
+        self.assertEqual(["upload-limit-raised"], [record["event"] for record in self.events()])
 
 
 if __name__ == "__main__":
