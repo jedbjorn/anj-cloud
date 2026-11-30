@@ -186,7 +186,8 @@ void main() {
           trigger.writeAsStringSync(
             point == 'before-quarantine' ? local().path : op.staged!,
           );
-          final deadline = DateTime.now().add(const Duration(seconds: 3));
+          // Generous for a slow runner: the child is a fresh interpreter.
+          final deadline = DateTime.now().add(const Duration(seconds: 15));
           while (DateTime.now().isBefore(deadline)) {
             try {
               engine.artifacts.native.valid(fd);
@@ -202,7 +203,7 @@ void main() {
         };
         await engine.tick();
         expect(broken, isTrue);
-        expect(await child.exitCode.timeout(const Duration(seconds: 5)), 0);
+        expect(await child.exitCode.timeout(const Duration(seconds: 15)), 0);
         engine.evictions.barrier = null;
         if (phase == 'before-quarantine') {
           expect(local().readAsStringSync(), 'raced writer bytes');

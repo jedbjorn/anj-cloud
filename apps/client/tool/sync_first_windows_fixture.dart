@@ -517,6 +517,233 @@ Future<void> main(List<String> args) async {
           !a.file(userPath).existsSync(),
     );
     claims['held user file: observed'] = observed;
+
+    // ------------------------- A replacement while the old file is held open
+    // (fix round 1, finding 3): B uploads a new version while another
+    // process holds A's file open without delete sharing.
+    final replacePath = path('held/replace.txt');
+    const oldText = 'old version kept until the new one is installed\n';
+    const newText = 'new version from device B\n';
+    b.file(replacePath).writeAsStringSync(oldText * 16, flush: true);
+    await b.settle(2);
+    await a.settle(2);
+    claim(
+      'replacement: the old version is on A',
+      a.file(replacePath).existsSync() &&
+          a.file(replacePath).readAsStringSync() == oldText * 16,
+    );
+    final replaceHolder = await _Holder.start(
+      a.file(replacePath).path,
+      holderDir,
+      'replace',
+    );
+    holders.add(replaceHolder);
+    note(
+      'replacement: holder pid ${replaceHolder.process.pid} holds '
+      '${a.file(replacePath).path} (FileShare.None)',
+    );
+    b.file(replacePath).writeAsStringSync(newText * 16, flush: true);
+    await b.settle(2);
+    note('replacement: B uploaded the new version');
+    // Sampled between the engine's await points during every pass below:
+    // the old file must never be missing before the new one is installed.
+    final missingSamples = <String>[];
+    var samples = 0;
+    final sampler = Timer.periodic(const Duration(milliseconds: 1), (_) {
+      samples++;
+      if (!a.file(replacePath).existsSync()) {
+        missingSamples.add(DateTime.now().toIso8601String());
+      }
+    });
+    Future<Map<String, Object?>> seeReplace(String when) async {
+      final entry = a.store.entries[replacePath];
+      final file = a.file(replacePath);
+      String? text;
+      try {
+        text = file.existsSync() ? file.readAsStringSync() : null;
+      } on FileSystemException catch (e) {
+        text = 'unreadable: ${e.osError?.errorCode}';
+      }
+      final folderNames = Directory(
+        p.join(a.tree.root.path, path('held')),
+      ).listSync().map((f) => p.basename(f.path)).toList()..sort();
+      final seen = {
+        'when': when,
+        'fileExists': file.existsSync(),
+        'content': text == null
+            ? null
+            : text.startsWith('unreadable')
+            ? text
+            : text == oldText * 16
+            ? 'old'
+            : text == newText * 16
+            ? 'new'
+            : 'other',
+        'status': entry?.status,
+        'conflict': entry?.conflict,
+        'operations': [
+          for (final o in a.store.operations.values)
+            if (o.path == replacePath || o.data['entryPath'] == replacePath)
+              '${o.kind}${o.data['role'] == null ? '' : ':${o.data['role']}'}',
+        ],
+        'preservedCopies': entry?.preservedCopies.length,
+        'folder': folderNames,
+        'staging': a.staging().length,
+        'attention': await attention(a),
+        'header': header(a),
+      };
+      note('replacement: $when: ${jsonEncode(seen)}');
+      return seen;
+    }
+
+    final replaceSeen = <Map<String, Object?>>[];
+    await a.engine.tick();
+    replaceSeen.add(await seeReplace('after one pass while held'));
+    await a.engine.tick();
+    replaceSeen.add(await seeReplace('after a second pass while held'));
+    claim(
+      'replacement while held: the old file stays at its name, no data '
+      'lost, the header never says Needs attention',
+      replaceSeen.every(
+        (s) =>
+            s['fileExists'] == true &&
+            s['header'] != SyncStatus.attention.label,
+      ),
+      {
+        'content': [for (final s in replaceSeen) s['content']],
+        'status': [for (final s in replaceSeen) s['status']],
+      },
+    );
+    final replaceClosed = await replaceHolder.release();
+    holders.remove(replaceHolder);
+    note('replacement: holder released (closed at $replaceClosed)');
+    await a.engine.tick();
+    replaceSeen.add(await seeReplace('after the next pass after release'));
+    await a.engine.tick();
+    replaceSeen.add(await seeReplace('after one more pass'));
+    sampler.cancel();
+    final last = replaceSeen.last;
+    claim(
+      'replacement: after release the new version is installed',
+      last['content'] == 'new' && last['conflict'] == null,
+      {
+        'installedAfterPasses': [
+          for (final s in replaceSeen.skip(2)) s['content'],
+        ],
+      },
+    );
+    claim(
+      'replacement: the old file was never missing before the install',
+      missingSamples.isEmpty,
+      {'samples': samples, 'missing': missingSamples.length},
+    );
+    claim(
+      'replacement: no set-aside copy is left (no conflict file, no '
+      'preserved copy, no preserve or retained record, nothing pending)',
+      (last['folder'] as List).every((n) => !'$n'.contains('(conflict')) &&
+          (last['preservedCopies'] ?? 0) == 0 &&
+          (last['operations'] as List).every(
+            (o) => !'$o'.startsWith('preserve') && !'$o'.startsWith('retained'),
+          ) &&
+          a.engine.cleanup.pending.isEmpty &&
+          (last['attention'] as List).isEmpty,
+      {'folder': last['folder'], 'operations': last['operations']},
+    );
+    claims['replacement: observed'] = replaceSeen;
+
+    // ------------- A cloud rename while A holds unsynced changed bytes (fix
+    // round 1, finding 1): B renames the file; A changed it locally first.
+    final oldName = path('ren/report.txt');
+    final newName = path('ren/report renamed.txt');
+    b.file(oldName)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync('synced version\n' * 16, flush: true);
+    await b.settle(2);
+    await a.settle(2);
+    final idBefore = a.store.entries[oldName]?.fileId;
+    claim('rename: synced to A', a.file(oldName).existsSync(), {
+      'fileId': idBefore,
+    });
+    b.file(oldName).renameSync(b.file(newName).path);
+    await b.settle(2);
+    note(
+      'rename: B renamed it to "${p.posix.basename(newName)}"; '
+      'B\'s row fileId ${b.store.entries[newName]?.fileId}',
+    );
+    claim(
+      'rename: the cloud kept the file ID (a rename, not a delete + create)',
+      idBefore != null && b.store.entries[newName]?.fileId == idBefore,
+      {'before': idBefore, 'after': b.store.entries[newName]?.fileId},
+    );
+    const changed = 'changed on A, not yet synced\n';
+    a.file(oldName).writeAsStringSync(changed * 8, flush: true);
+    note('rename: A\'s user changed the file at the old name (unsynced)');
+    List<String> renFolder() =>
+        Directory(p.join(a.tree.root.path, path('ren')))
+            .listSync()
+            .map((f) => p.basename(f.path))
+            .toList()
+          ..sort();
+    List<String> copies() => [
+      for (final n in renFolder())
+        if (n.contains('(conflict')) n,
+    ];
+    await a.engine.tick();
+    final afterOne = renFolder();
+    note('rename: after one pass A\'s folder holds ${jsonEncode(afterOne)}');
+    await a.engine.tick();
+    await a.engine.tick();
+    final afterThree = renFolder();
+    note(
+      'rename: after three passes A\'s folder holds '
+      '${jsonEncode(afterThree)}',
+    );
+    final aside = copies();
+    String which(File f) {
+      if (!f.existsSync()) return 'absent';
+      final t = f.readAsStringSync();
+      return t == changed * 8
+          ? 'changed (A)'
+          : t == 'synced version\n' * 16
+          ? 'synced (cloud)'
+          : 'other';
+    }
+
+    await b.settle(2);
+    final renameSeen = {
+      'aFolder': afterThree,
+      'aNewName': which(a.file(newName)),
+      'aOldNameExists': a.file(oldName).existsSync(),
+      'aCopies': {for (final n in aside) n: which(a.file(path('ren/$n')))},
+      'aRow': a.store.entries[newName]?.status,
+      'aRowFileId': a.store.entries[newName]?.fileId,
+      'bNewName': which(b.file(newName)),
+      'bCopies': {for (final n in aside) n: which(b.file(path('ren/$n')))},
+    };
+    note('rename: observed ${jsonEncode(renameSeen)}');
+    claims['rename: observed'] = renameSeen;
+    // The accepted outcome (spec #62 fix round 2): the engine follows the
+    // rename, so A's file moves to the new name with its edits and uploads
+    // them; no conflict copy is made.
+    claim(
+      'rename: followed: the file is at the new name with A\'s changed '
+      'bytes, the old name is gone, and no conflict copy is made',
+      !a.file(oldName).existsSync() &&
+          renameSeen['aNewName'] == 'changed (A)' &&
+          aside.isEmpty,
+      {'aNewName': renameSeen['aNewName'], 'copies': aside},
+    );
+    claim(
+      'rename: further passes make no conflict copy',
+      afterOne.every((n) => !n.contains('(conflict')) &&
+          afterThree.every((n) => !n.contains('(conflict')),
+      {'afterOne': afterOne, 'afterThree': afterThree},
+    );
+    claim(
+      'rename: B converges to A\'s changed bytes at the new name',
+      renameSeen['bNewName'] == 'changed (A)' &&
+          (renameSeen['bCopies'] as Map).isEmpty,
+    );
     claim(
       'end: no row anywhere needs attention on A or B',
       (await attention(a)).isEmpty && (await attention(b)).isEmpty,
