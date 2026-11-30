@@ -405,6 +405,14 @@ class Fixture:
     def gateway_log(self, since):
         return self.stack.run(["docker", "logs", "--since", since, self.stack.project + "-access-1"])
 
+    async def ensure_admin(self):
+        """The fixture user may open the owner console (granted through the recovery CLI)."""
+        try:
+            await asyncio.to_thread(self.operator.call, "admin", op="user-admin", uid=FIXTURE_USERS[0], admin=True)
+        except RuntimeError as error:
+            if "an admin already" not in str(error):
+                raise
+
     async def console_settings(self, actor, mib):
         """The owner console route (spec #27): read the revision, then the confirmed change."""
         body, _ = await actor.request("GET", "/v1/admin/settings")
@@ -435,7 +443,7 @@ class Fixture:
             if repeat or (await asyncio.to_thread(self.operator.call, "settings-get"))["upload_limit_bytes"] != expected:
                 raise RuntimeError("The raise was not one-time")
             cases.append({"saved": value, "after_start": limit, "event_lines": lines, "second_start_lines": repeat})
-        await asyncio.to_thread(self.operator.call, "admin", op="user-admin", uid=FIXTURE_USERS[0], admin=True)
+        await self.ensure_admin()
         console = {}
         for mib in (251, 250):
             status, reply = await self.console_settings(a, mib)
@@ -466,10 +474,7 @@ class Fixture:
             raised["console"] = await self.console_settings(b, 250)
             signal.write_text(str(int(time.time() * 1000)))
         try:
-            try:
-                await asyncio.to_thread(self.operator.call, "admin", op="user-admin", uid=FIXTURE_USERS[0], admin=True)
-            except RuntimeError:
-                pass                                        # already an admin (row5)
+            await self.ensure_admin()
             claims = await self.run_client(self.client("held", a, path, source=str(source), sha256=digest, limit=64 * MIB,
                                                        signal=str(signal)), on_ready=raise_limit)
             status, reply = raised["console"]
