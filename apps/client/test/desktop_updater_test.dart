@@ -621,6 +621,32 @@ void main() {
       expect(feed.downloads, 1, reason: 'the verified download is kept');
     });
 
+    test('after Later, with the feed not askable: the notice comes back and '
+        'the status says why', () async {
+      feed.served = await signed(11);
+      final update = updater();
+      await update.start();
+      await idle(update);
+      for (final reason in [
+        DesktopUpdater.syncNotRunning,
+        DesktopUpdater.pairFirst,
+      ]) {
+        update.later();
+        expect(update.notice, isNull);
+        feed
+          ..ready = false
+          ..unavailable = reason;
+        await update.check(manual: true);
+        expect(update.notice, 'Update available (version 2026.11.05.11)');
+        expect(update.status, reason);
+        expect((update.phase, update.busy), (DesktopUpdatePhase.ready, false));
+      }
+      expect(feed.downloads, 1, reason: 'the verified download is kept');
+      // Dismissing the reason leaves the offer.
+      update.dismissStatus();
+      expect(update.notice, 'Update available (version 2026.11.05.11)');
+    });
+
     test('a check already running reports to the user', () async {
       final update = updater();
       await update.start();
@@ -824,6 +850,32 @@ void main() {
         await tester.pumpAndSettle();
         update.cancelWaiting();
         await tester.pumpAndSettle();
+      });
+
+      testWidgets('after Later and with sync not running: the notice and the '
+          'reason both show', (tester) async {
+        feed.served = await tester.runAsync(() => signed(11));
+        final update = updater();
+        await tester.runAsync(() async {
+          await update.start();
+          await idle(update);
+        });
+        await tester.pumpWidget(
+          CloudApp(controller: controller, updater: update),
+        );
+        await tester.tap(find.byKey(const ValueKey('update-later')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('update-notice')), findsNothing);
+        feed
+          ..ready = false
+          ..unavailable = DesktopUpdater.syncNotRunning;
+        await choose(tester);
+        expect(
+          find.text('Update available (version 2026.11.05.11)'),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('update-now')), findsOneWidget);
+        expect(status(tester), DesktopUpdater.syncNotRunning);
       });
 
       testWidgets('failed download, unverified release, unready feed', (

@@ -270,6 +270,10 @@ class DesktopUpdater extends ChangeNotifier {
     if (build == null || phase == DesktopUpdatePhase.off) return;
     if (manual) {
       problem = detail = updated = null;
+      // A verified offer dismissed with Later comes back at once, also when
+      // the feed cannot be asked: the notice shows, and the status says why
+      // the check could not run.
+      if (phase == DesktopUpdatePhase.ready) dismissed = false;
       if (!feed.ready) {
         checkResult = DesktopCheck.none;
         problem = feed.unavailable;
@@ -291,7 +295,6 @@ class DesktopUpdater extends ChangeNotifier {
       }
       _reporting = true;
       checkResult = DesktopCheck.checking;
-      if (phase == DesktopUpdatePhase.ready) dismissed = false;
       notifyListeners();
       // A check already running reports to the user when it ends.
       if (_checking) return;
