@@ -15,12 +15,15 @@
 #   -Mode live    rows 1 and the held-open pass on a live stack:
 #                 tool/sync_first_windows_fixture.dart -Config (written by
 #                 deploy/sync_first_windows_fixture.py).
+#   -Mode test    flutter test -Tests (default test/sync_cleanup_test.dart)
+#                 against the bundle's anj_rootfs.dll, with TEMP and TMP in
+#                 -Work so that nothing is written outside C:\anj.
 #
 # -Work must be absent (disposable, under C:\anj); it is removed afterwards
 # unless -Keep. Evidence (every step's output, sequence.txt with timestamps)
 # goes to -Evidence. Exits 1 unless every claim passed.
 param(
-  [Parameter(Mandatory)][ValidateSet('purge', 'held', 'live')][string]$Mode,
+  [Parameter(Mandatory)][ValidateSet('purge', 'held', 'live', 'test')][string]$Mode,
   [string]$Source = 'C:\anj\work\client',
   [string]$Work = 'C:\anj\work\f29\run',
   [string]$Evidence = 'C:\anj\evidence\f29win\run',
@@ -28,6 +31,7 @@ param(
   [int]$Terminal = 1000,
   [int]$Downloads = 600,
   [int]$Timeout = 1800,
+  [string[]]$Tests = @('test/sync_cleanup_test.dart'),
   [switch]$Keep
 )
 $ErrorActionPreference = 'Stop'
@@ -56,12 +60,21 @@ function Claim([string]$Name, [bool]$Passed, $Detail) {
   if ($Passed) { Note "PASS $Name$text" } else { Note "FAIL $Name$text"; $script:failed += $Name }
 }
 
-# A one-shot Limited task running the seed tool or the live fixture; returns
-# the task name. Output goes to <Evidence>\<Name>.out.
+# The last lines of a file as plain strings (Get-Content's carry provider
+# properties, which ConvertTo-Json would serialize).
+function Tail-Text([string]$Path, [int]$Lines) {
+  return ,@(Get-Content $Path -Tail $Lines | ForEach-Object { "$_" })
+}
+
+# The seed tool or the live fixture in a one-shot Limited task; returns the
+# task name. Output goes to <Evidence>\<Name>.out.
 function Start-Engine([string]$Name, [string]$Arguments) {
   $log = Join-Path $Evidence "$Name.out"
-  $cmd = "set ANJ_ROOTFS_LIBRARY=$dll&& set PUB_CACHE=C:\anj\pub-cache&& set DART_SUPPRESS_ANALYTICS=true&& " +
-    "`"$dart`" run $Arguments > `"$log`" 2>&1"
+  return Start-Limited $Name ("set ANJ_ROOTFS_LIBRARY=$dll&& set PUB_CACHE=C:\anj\pub-cache&& set DART_SUPPRESS_ANALYTICS=true&& " +
+    "`"$dart`" run $Arguments > `"$log`" 2>&1") "dart run $Arguments"
+}
+# A one-shot Limited task running [cmd] (a cmd.exe line) in -Source.
+function Start-Limited([string]$Name, [string]$cmd, [string]$Label) {
   $a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"$cmd`"" -WorkingDirectory $Source
   $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
   $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
@@ -69,7 +82,7 @@ function Start-Engine([string]$Name, [string]$Arguments) {
   $task = "anj-f29-$Name"
   Register-ScheduledTask -TaskName $task -TaskPath $taskPath -Action $a -Principal $p -Settings $s -Force | Out-Null
   Start-ScheduledTask -TaskPath $taskPath -TaskName $task
-  Note "started $Name (unelevated task): dart run $Arguments"
+  Note "started $Name (unelevated task): $Label"
   return $task
 }
 # Waits for the task; returns its exit code (the cmd line's).
@@ -161,19 +174,25 @@ try {
       }
       $killed = $false
       if ((Test-Path $out) -and (Select-String -Quiet -Pattern 'chunk terminal \d+' $out)) {
+        # Each of this run's dart processes and their children
+        # (TerminateProcess, as SIGKILL on Linux).
         $victims = @(Get-OurDart)
-        # The whole tree of each (TerminateProcess, as SIGKILL on Linux).
-        foreach ($v in $victims) { taskkill /T /F /PID $v.ProcessId 2>&1 | Out-Null }
+        $all = Get-CimInstance Win32_Process
+        $tree = @($victims)
+        for ($i = 0; $i -lt $tree.Count; $i++) {
+          $tree += @($all | Where-Object { $_.ParentProcessId -eq $tree[$i].ProcessId -and $_.ProcessId -notin $tree.ProcessId })
+        }
+        foreach ($v in $tree) { Stop-Process -Id $v.ProcessId -Force -ErrorAction SilentlyContinue }
         $killed = $victims.Count -gt 0
-        Note "killed (taskkill /T /F) after '$((Select-String -Pattern 'chunk \w+ \d+' $out | Select-Object -Last 1).Line)': $($victims | ForEach-Object { "$($_.Name) $($_.ProcessId)" })"
+        Note "killed (Stop-Process -Force, $(($tree | ForEach-Object { "$($_.Name) $($_.ProcessId)" }) -join ', ')) after '$((Select-String -Pattern 'chunk \w+ \d+' $out | Select-Object -Last 1).Line)'"
       }
       $null = Wait-Engine $task 60
-      Claim 'the first open was killed mid-purge' $killed (Get-Content $out -Tail 5)
+      Claim 'the first open was killed mid-purge' $killed (Tail-Text $out 5)
       # The manifest as the kill left it, for reading on the VM host.
       New-Item -ItemType Directory -Force (Join-Path $Evidence 'after-kill') | Out-Null
       Copy-Item (Join-Path $Work 'profile\manifest.sqlite*') (Join-Path $Evidence 'after-kill')
       $code = Run-Engine 'open-2' "tool/sync_first_seed.dart open $Work"
-      Claim 'the second open finished' ($code -eq 0) (Get-Content (Join-Path $Evidence 'open-2.out') -Tail 3)
+      Claim 'the second open finished' ($code -eq 0) (Tail-Text (Join-Path $Evidence 'open-2.out') 3)
       $code = Run-Engine 'verify' "tool/sync_first_seed.dart verify $Work"
       $verdict = Read-Json 'verify'
       if ($verdict) { $verdict | ConvertTo-Json -Compress -Depth 8 | Set-Content -Encoding utf8 (Join-Path $Evidence 'verify.json') }
@@ -192,7 +211,7 @@ try {
       $held = @((Join-Path $stage $terminalName), (Join-Path $stage $orphanName))
       $holder = Start-Holder $held 'purge'; $holders += $holder
       $code = Run-Engine 'open-held' "tool/sync_first_seed.dart open $Work"
-      Claim 'purge with names held open: the open finished' ($code -eq 0) (Get-Content (Join-Path $Evidence 'open-held.out') -Tail 2)
+      Claim 'purge with names held open: the open finished' ($code -eq 0) (Tail-Text (Join-Path $Evidence 'open-held.out') 2)
       $code = Run-Engine 'state-held' "tool/sync_first_seed.dart state $Work"
       $s = Read-Json 'state-held'
       Claim 'held: the purge finished' ($s.purge.step -eq 'done') $s.purge
@@ -212,6 +231,17 @@ try {
       $verdict = Read-Json 'verify'
       if ($verdict) { $verdict | ConvertTo-Json -Compress -Depth 8 | Set-Content -Encoding utf8 (Join-Path $Evidence 'verify.json') }
       Claim 'released: verify passes every claim' (($code -eq 0) -and $verdict -and -not $verdict.failed) $verdict.failed
+    }
+    'test' {
+      New-Item -ItemType Directory -Force $Work | Out-Null
+      $flutter = 'C:\anj\toolchains\flutter-3.47.9\bin\flutter.bat'
+      $log = Join-Path $Evidence 'test.out'
+      $list = $Tests -join ' '
+      $task = Start-Limited 'test' ("set TEMP=$Work&& set TMP=$Work&& set ANJ_ROOTFS_LIBRARY=$dll&& set PUB_CACHE=C:\anj\pub-cache&& " +
+        "set FLUTTER_SUPPRESS_ANALYTICS=true&& call `"$flutter`" --suppress-analytics test --no-pub --concurrency=1 $list > `"$log`" 2>&1") "flutter test $list"
+      $code = Wait-Engine $task
+      $tail = Tail-Text $log 1
+      Claim "flutter test $list" ($code -eq 0) $tail
     }
     'live' {
       if (-not $Config -or -not (Test-Path $Config)) { throw "missing -Config $Config" }
@@ -234,7 +264,7 @@ try {
   if (-not $Keep -and (Test-Path $Work)) {
     # Plain files and folders only (the seed makes no links that leave Work).
     cmd /d /c "rmdir /s /q `"$Work`"" | Out-Null
-    Note "removed $Work: $(-not (Test-Path $Work))"
+    Note "removed ${Work}: $(-not (Test-Path $Work))"
   }
 }
 if ($script:failed.Count) { Note "RESULT FAIL: $($script:failed -join '; ')"; exit 1 }

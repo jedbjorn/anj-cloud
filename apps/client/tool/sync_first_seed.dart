@@ -6,6 +6,8 @@
 //   dart run tool/sync_first_seed.dart seed   WORK [--terminal 1000] [--downloads 600] [--phone]
 //   dart run tool/sync_first_seed.dart open   WORK [--pause-ms 300]
 //   dart run tool/sync_first_seed.dart verify WORK
+//   dart run tool/sync_first_seed.dart state  WORK
+//   dart run tool/sync_first_seed.dart pass   WORK
 //
 // `seed` makes WORK/files/anj-cloud (the synchronized root) and WORK/profile
 // (the manifest and its private staging), writes no cloud request, and
@@ -24,6 +26,15 @@
 // after each committed chunk and sleeps, so a harness can kill it mid-purge
 // (SIGKILL) and run `open` again. `verify` opens it once more (a second open
 // must change nothing) and prints one JSON line; it exits 1 on any failure.
+// `state` opens it and prints what is left (terminal rows, the pending
+// unlink list, which seeded names are still in staging, attention rows);
+// `pass` does the same after one offline pass (`SyncEngine.tick`, which ends
+// with the cleanup every pass runs): with a staging name held open on
+// Windows, the row goes at once and the name waits on the pending list for
+// the next pass (tool/windows/sync_first_windows.ps1).
+//
+// Every command uses the platform's root boundary: Linux's, or on Windows
+// anj_rootfs.dll (`ANJ_ROOTFS_LIBRARY`, else beside the executable).
 import 'dart:convert';
 import 'dart:io';
 
@@ -35,7 +46,9 @@ import 'package:anj_cloud/core/state/model.dart';
 import 'package:anj_cloud/core/sync/entry_projection.dart';
 import 'package:anj_cloud/core/sync/sync_cleanup.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
+import 'package:anj_cloud/core/sync/sync_schedule.dart';
 import 'package:anj_cloud/platform/native/native_root_fs.dart';
+import 'package:anj_cloud/platform/windows/windows_root_fs.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 
@@ -70,14 +83,22 @@ Future<void> main(List<String> args) async {
         };
       }
       final engine = open(work);
-      stdout.writeln(
-        'opened ${engine.manifest.setting(SyncCleanup.purgeKey)}',
-      );
+      stdout.writeln('opened ${engine.manifest.setting(SyncCleanup.purgeKey)}');
       engine.close();
     case 'verify':
       final verdict = await verify(work);
       stdout.writeln(jsonEncode(verdict));
       if (verdict['failed'] != null) exit(1);
+    case 'state':
+    case 'pass':
+      final engine = open(work);
+      if (args[0] == 'pass') {
+        final watch = Stopwatch()..start();
+        await engine.tick();
+        stdout.writeln('pass ${watch.elapsedMilliseconds} ms');
+      }
+      stdout.writeln(jsonEncode(await state(work, engine)));
+      engine.close();
     default:
       stderr.writeln('unknown command ${args[0]}');
       exit(2);
@@ -85,6 +106,33 @@ Future<void> main(List<String> args) async {
 }
 
 String sha(List<int> bytes) => sha256.convert(bytes).toString();
+
+/// This platform's root boundary: anj_rootfs.dll on Windows, else the
+/// shared native library (Linux; Android and macOS pass their own).
+RootFilesystem platformRootFs() =>
+    Platform.isWindows ? windowsRootFilesystem() : NativeRootFs();
+
+/// A second name [link] for the file [existing], as an install links it.
+void hardLink(String existing, String link) {
+  final result = Platform.isWindows
+      // mklink /H needs no elevation (CreateHardLinkW).
+      // mklink reads a '/' as a switch: Windows separators only.
+      ? Process.runSync('cmd', [
+          '/d',
+          '/c',
+          'mklink',
+          '/H',
+          p.normalize(link),
+          p.normalize(existing),
+        ])
+      : Process.runSync('ln', [existing, link]);
+  if (result.exitCode != 0 || !File(link).existsSync()) {
+    throw FileSystemException(
+      'hard link failed (${result.exitCode}): ${result.stderr}',
+      link,
+    );
+  }
+}
 
 /// A fresh staging name as the engine makes them.
 String _name(String role, int i, {bool phone = false}) =>
@@ -98,10 +146,7 @@ String onDisk(RootTree tree, String path) =>
 /// Every name in the private staging area: the profile's staging folder and,
 /// on Android, the phone folders' shared staging.
 List<String> stagingNames(RootTree tree) => [
-  for (final folder in [
-    tree.staging.path,
-    ?tree.phoneFolders?.sharedStagePath,
-  ])
+  for (final folder in [tree.staging.path, ?tree.phoneFolders?.sharedStagePath])
     if (Directory(folder).existsSync())
       for (final item in Directory(folder).listSync()) p.basename(item.path),
 ]..sort();
@@ -120,7 +165,7 @@ Map<String, Object?> seed(
   if (work.existsSync() && work.listSync().isNotEmpty) {
     throw StateError('The work folder must be absent or empty.');
   }
-  native ??= NativeRootFs();
+  native ??= platformRootFs();
   final profile = Directory('${work.path}/profile')
     ..createSync(recursive: true);
   final tree = RootTree.setup(
@@ -180,9 +225,11 @@ Map<String, Object?> seed(
     final file = File(onDisk(tree, path))
       ..parent.createSync(recursive: true)
       ..writeAsStringSync(text, flush: true);
-    for (var parent = p.posix.dirname(path);
-        parent != '.';
-        parent = p.posix.dirname(parent)) {
+    for (
+      var parent = p.posix.dirname(path);
+      parent != '.';
+      parent = p.posix.dirname(parent)
+    ) {
       store.entries.putIfAbsent(
         parent,
         () => Entry(parent, ItemKind.directory)
@@ -197,7 +244,7 @@ Map<String, Object?> seed(
     // make where the platform can link (not Android: installs rename).
     if (native!.hardLinks) {
       final alias = _name('download', 50000 + live.length);
-      Process.runSync('ln', [file.path, staged(alias)]);
+      hardLink(file.path, staged(alias));
       artifact(
         path,
         alias,
@@ -351,18 +398,65 @@ SyncEngine open(Directory work, {RootFilesystem? native}) {
   final tree = RootTree(
     Directory(seeded['root'] as String),
     Directory(seeded['staging'] as String),
-    native ?? NativeRootFs(),
+    native ?? platformRootFs(),
   );
   return SyncEngine(store, tree, const DisconnectedCloud());
 }
 
+/// What [engine]'s profile holds now: the purge record, terminal rows, the
+/// pending unlink list, which seeded names (`seed.json` `doomed`, `orphans`
+/// and the first terminal download) are still in staging, and the rows
+/// that would ask for attention, with the header status they derive.
+Future<Map<String, Object?>> state(Directory work, SyncEngine engine) async {
+  final seeded =
+      jsonDecode(File('${work.path}/seed.json').readAsStringSync()) as Map;
+  final store = engine.manifest;
+  final names = stagingNames(engine.tree);
+  final watched = <String>{
+    _name('download', 1),
+    ...(seeded['doomed'] as List).cast<String>(),
+    ...(seeded['orphans'] as List).cast<String>(),
+  };
+  final attention = <String>[];
+  for (final entry in store.entries.values) {
+    final row =
+        jsonDecode(jsonEncode(await projectEntry(engine, entry))) as Map;
+    if (row['conflict'] != null ||
+        (row['presentationErrors'] as List).isNotEmpty) {
+      attention.add(entry.path);
+    }
+  }
+  return {
+    'purge': jsonDecode(store.setting(SyncCleanup.purgeKey) ?? 'null'),
+    'terminalEntries': store.entries.values
+        .where((e) => isTerminalStatus(e.status))
+        .length,
+    'rowsUnderDeletedFolder': store.entries.keys
+        .where((k) => k == deletedFolder || p.posix.isWithin(deletedFolder, k))
+        .length,
+    'pending': [for (final name in engine.cleanup.pending) p.basename(name)],
+    'stillInStaging': [
+      for (final name in watched)
+        if (names.contains(name)) name,
+    ]..sort(),
+    'stagingFiles': names.length,
+    'attention': attention,
+    'header': deriveStatus(
+      paused: false,
+      offline: false,
+      unpaired: false,
+      message: engine.message,
+      entries: store.entries.values,
+      operations: store.operations.values,
+    ).label,
+  };
+}
+
 String _dump(SyncEngine engine) => jsonEncode({
-  'entries': [
-    for (final e in engine.manifest.entries.values) e.toJson(),
-  ]..sort((a, b) => (a['path'] as String).compareTo(b['path'] as String)),
-  'operations': [
-    for (final o in engine.manifest.operations.values) o.toJson(),
-  ]..sort((a, b) => (a['id'] as String).compareTo(b['id'] as String)),
+  'entries': [for (final e in engine.manifest.entries.values) e.toJson()]
+    ..sort((a, b) => (a['path'] as String).compareTo(b['path'] as String)),
+  'operations': [for (final o in engine.manifest.operations.values) o.toJson()]
+    ..sort((a, b) => (a['id'] as String).compareTo(b['id'] as String)),
   'staging': stagingNames(engine.tree),
 });
 
@@ -407,7 +501,10 @@ Future<Map<String, Object?>> verify(
   ];
   claim('0 orphan private files', orphans.isEmpty, orphans);
   final doomed = [
-    for (final name in [...seeded['doomed'] as List, ...seeded['orphans'] as List])
+    for (final name in [
+      ...seeded['doomed'] as List,
+      ...seeded['orphans'] as List,
+    ])
       if (names.contains(name)) name,
   ];
   claim('seeded copies and orphans gone', doomed.isEmpty, doomed);
@@ -418,7 +515,9 @@ Future<Map<String, Object?>> verify(
   );
   final recovery = [
     for (final e in store.entries.values)
-      if (e.preservedCopies.isNotEmpty || e.remoteCopy != null || e.conflict != null)
+      if (e.preservedCopies.isNotEmpty ||
+          e.remoteCopy != null ||
+          e.conflict != null)
         e.path,
     for (final o in store.operations.values)
       if (o.kind == 'retained') o.path,

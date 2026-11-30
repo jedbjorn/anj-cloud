@@ -21,8 +21,9 @@
 //   list; after release the next pass removes it.
 // - A held user file: B deletes a file A's user holds open in the synced
 //   folder. Recorded as observed while held (the file, its row, the header);
-//   claimed: nothing needs attention, and after release the next pass
-//   converges (file, row, operations and private names gone).
+//   claimed: the header never says Needs attention, after release the next
+//   pass converges (file, row, operations and private names gone) and the
+//   deletion stands.
 //
 // Prints one JSON line {claims, sequence, failed?}; exits 1 if a claim failed.
 import 'dart:async';
@@ -62,45 +63,65 @@ class _Device {
 
 /// Another process holding [path] open with FileShare.None (no delete
 /// sharing), as an editor or a scanner can: Windows refuses every unlink of
-/// the file, under any of its names, until [release].
+/// the file, under any of its names, until [release]. It is told to close
+/// by a flag file in [dir] and reports each step in another (its stdin is
+/// not used: PowerShell's own host reads a redirected stdin).
 class _Holder {
-  _Holder._(this.process, this.path);
+  _Holder._(this.process, this.path, this._release, this._done);
   final Process process;
   final String path;
+  final File _release;
+  final File _done;
 
-  static Future<_Holder> start(String path) async {
-    final quoted = path.replaceAll("'", "''");
+  static Future<_Holder> start(String path, Directory dir, String tag) async {
+    dir.createSync(recursive: true);
+    String flag(String name) => p.join(dir.path, 'holder-$tag.$name');
+    final ready = File(flag('ready'));
+    final release = File(flag('release'));
+    final done = File(flag('done'));
+    String quote(String s) => "'${s.replaceAll("'", "''")}'";
+    final script =
+        '\$f = [System.IO.File]::Open(${quote(path)}, \'Open\', \'Read\', \'None\'); '
+        'Set-Content -Encoding ascii ${quote(ready.path)} (Get-Date).ToString(\'o\'); '
+        'while (-not (Test-Path ${quote(release.path)})) { Start-Sleep -Milliseconds 100 }; '
+        '\$f.Close(); '
+        'Set-Content -Encoding ascii ${quote(done.path)} (Get-Date).ToString(\'o\')';
+    final encoded = base64.encode([
+      for (final unit in script.codeUnits) ...[unit & 0xff, unit >> 8],
+    ]);
     final process = await Process.start('powershell.exe', [
       '-NoProfile',
       '-NonInteractive',
-      '-Command',
-      "\$f = [System.IO.File]::Open('$quoted', 'Open', 'Read', 'None'); "
-          "[Console]::Out.WriteLine('held'); [Console]::Out.Flush(); "
-          "[void][Console]::In.ReadLine(); \$f.Close(); "
-          "[Console]::Out.WriteLine('released')",
+      '-EncodedCommand',
+      encoded,
     ]);
-    final lines = process.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .asBroadcastStream();
+    process.stdout.drain<void>();
     process.stderr.drain<void>();
-    final first = await lines.first.timeout(const Duration(seconds: 30));
-    if (first.trim() != 'held') {
-      process.kill();
-      throw StateError('holder did not open $path: $first');
+    var exited = false;
+    unawaited(process.exitCode.then((_) => exited = true));
+    final deadline = DateTime.now().add(const Duration(seconds: 30));
+    while (!ready.existsSync()) {
+      if (exited || DateTime.now().isAfter(deadline)) {
+        process.kill();
+        throw StateError('holder did not open $path');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    final holder = _Holder._(process, path);
-    holder._released = lines.firstWhere((l) => l.trim() == 'released');
-    return holder;
+    return _Holder._(process, path, release, done);
   }
 
-  late final Future<String> _released;
-
-  Future<void> release() async {
-    process.stdin.writeln();
-    await process.stdin.close();
-    await _released.timeout(const Duration(seconds: 30));
+  /// Closes the handle; returns when the holder closed it (its own time).
+  Future<String> release() async {
+    _release.writeAsStringSync('release');
+    final deadline = DateTime.now().add(const Duration(seconds: 30));
+    while (!_done.existsSync()) {
+      if (DateTime.now().isAfter(deadline)) {
+        throw StateError('holder of $path did not release it');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
     await process.exitCode.timeout(const Duration(seconds: 30));
+    return _done.readAsStringSync().trim();
   }
 }
 
@@ -334,7 +355,8 @@ Future<void> main(List<String> args) async {
     final heldName = p.join(a.tree.staging.path, names.first);
     a.file(heldPath).deleteSync();
     note('held pass: A\'s user deleted $heldPath');
-    final stagingHolder = await _Holder.start(heldName);
+    final holderDir = Directory(p.join(work.path, 'holders'));
+    final stagingHolder = await _Holder.start(heldName, holderDir, 'staging');
     holders.add(stagingHolder);
     note(
       'held pass: holder pid ${stagingHolder.process.pid} holds '
@@ -377,9 +399,9 @@ Future<void> main(List<String> args) async {
       noTrace(a, heldPath) &&
           a.engine.cleanup.pending.map(p.basename).contains(names.first),
     );
-    await stagingHolder.release();
+    final stagingClosed = await stagingHolder.release();
     holders.remove(stagingHolder);
-    note('held pass: holder released');
+    note('held pass: holder released (closed at $stagingClosed)');
     watch = Stopwatch()..start();
     await a.engine.tick();
     note('held pass: next pass on A took ${watch.elapsedMilliseconds} ms');
@@ -408,7 +430,11 @@ Future<void> main(List<String> args) async {
     claim('held user file: synced to A', a.file(userPath).existsSync(), {
       'privateNames': userNames,
     });
-    final userHolder = await _Holder.start(a.file(userPath).path);
+    final userHolder = await _Holder.start(
+      a.file(userPath).path,
+      holderDir,
+      'user',
+    );
     holders.add(userHolder);
     note(
       'held user file: holder pid ${userHolder.process.pid} holds '
@@ -459,19 +485,19 @@ Future<void> main(List<String> args) async {
     final first = await observe('after one pass while held');
     await a.engine.tick();
     final second = await observe('after a second pass while held');
+    // Recorded, not claimed: while the file is held its row stays (the file
+    // is still in the root) with the busy status (SC-048 F5).
     claim(
-      'held user file: nothing needs attention while held',
-      (first['attention'] as List).isEmpty &&
-          (second['attention'] as List).isEmpty &&
-          first['header'] != SyncStatus.attention.label &&
+      'held user file: the header never says Needs attention while held',
+      first['header'] != SyncStatus.attention.label &&
           second['header'] != SyncStatus.attention.label,
       {
         'header': [first['header'], second['header']],
       },
     );
-    await userHolder.release();
+    final userClosed = await userHolder.release();
     holders.remove(userHolder);
-    note('held user file: holder released');
+    note('held user file: holder released (closed at $userClosed)');
     await a.engine.tick();
     final after = await observe('after the next pass after release');
     claim(
@@ -482,6 +508,13 @@ Future<void> main(List<String> args) async {
           (after['pending'] as List).isEmpty &&
           (after['privateNamesInStaging'] as List).isEmpty &&
           (after['attention'] as List).isEmpty,
+    );
+    await b.settle(1);
+    claim(
+      'held user file: the deletion stands (not uploaded again, gone on B)',
+      !b.file(userPath).existsSync() &&
+          noTrace(b, userPath) &&
+          !a.file(userPath).existsSync(),
     );
     claims['held user file: observed'] = observed;
     claim(
