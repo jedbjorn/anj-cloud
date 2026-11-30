@@ -306,9 +306,14 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
     final path = job.fileId == null
         ? job.path
         : controller.entries
-            .where((entry) => entry['kind'] == 'file' &&
-                entry['fileId'] == job.fileId && visibleInLibrary(entry))
-            .singleOrNull?['path'] as String?;
+                  .where(
+                    (entry) =>
+                        entry['kind'] == 'file' &&
+                        entry['fileId'] == job.fileId &&
+                        visibleInLibrary(entry),
+                  )
+                  .singleOrNull?['path']
+              as String?;
     _showInFolder(
       path ?? '',
       missing: job.fileId == null
@@ -1053,7 +1058,8 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                 ),
                 // Phone-only menu entries (spec #28), after Pause sync: A4's
                 // Background sync switch, Wi-Fi setting and notifications,
-                // A5's "Apps with access", A7's update check.
+                // A5's "Apps with access"; the update check (A7 on Android,
+                // spec #37 on desktop) before Quit.
                 PopupMenuButton<_AppAction>(
                   tooltip: 'AnJ Cloud menu',
                   onSelected: (value) {
@@ -1088,6 +1094,7 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                         unawaited(widget.mobile?.openNotificationSettings());
                       case _AppAction.updates:
                         unawaited(widget.androidUpdater?.check(manual: true));
+                        unawaited(widget.updater?.check(manual: true));
                       case _AppAction.quit:
                         unawaited(lifecycle?.quit());
                     }
@@ -1137,10 +1144,17 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                         value: _AppAction.appsAccess,
                         child: Text('Apps with access'),
                       ),
-                    if (widget.androidUpdater != null)
+                    // Desktop: only an installed release build that can
+                    // update itself (spec #37); its outcome is the
+                    // updater's status line or notice.
+                    if (widget.androidUpdater != null ||
+                        (widget.updater?.enabled ?? false))
                       PopupMenuItem(
+                        key: const ValueKey('check-for-updates'),
                         value: _AppAction.updates,
-                        enabled: !widget.androidUpdater!.busy,
+                        enabled:
+                            !(widget.androidUpdater?.busy ??
+                                widget.updater!.busy),
                         child: const Text('Check for updates'),
                       ),
                     if (lifecycle != null)
@@ -1268,7 +1282,8 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                         ('Home', Icons.home),
                         ('Editing', Icons.edit),
                         ('Conflict', Icons.warning_amber_rounded),
-                        if (_hasDownloader) ('Downloader', Icons.move_to_inbox_outlined),
+                        if (_hasDownloader)
+                          ('Downloader', Icons.move_to_inbox_outlined),
                       ])
                         Tooltip(
                           message: name,

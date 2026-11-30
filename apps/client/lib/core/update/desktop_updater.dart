@@ -16,6 +16,10 @@ export 'update_blocker.dart' show controllerUpdateBlocker, updateStartsWhen;
 abstract interface class UpdateFeed implements Listenable {
   /// True while the feed can be asked (paired, worker running).
   bool get ready;
+
+  /// Why the feed cannot be asked while [ready] is false, for the user's
+  /// Check for updates.
+  String get unavailable;
   Future<ReleaseManifest?> latest(String target);
   Future<void> download(
     ReleaseManifest manifest,
@@ -30,6 +34,10 @@ class ControllerUpdateFeed implements UpdateFeed {
   @override
   bool get ready => controller.releaseFeedReady;
   @override
+  String get unavailable => controller.pairingState != 'paired'
+      ? DesktopUpdater.pairFirst
+      : DesktopUpdater.syncNotRunning;
+  @override
   Future<ReleaseManifest?> latest(String target) =>
       controller.releaseManifest(target);
   @override
@@ -43,6 +51,20 @@ class ControllerUpdateFeed implements UpdateFeed {
   @override
   void removeListener(VoidCallback listener) =>
       controller.removeListener(listener);
+}
+
+/// What the user's Check for updates shows in the status line.
+enum DesktopCheck {
+  none,
+
+  /// "Checking for updates…"
+  checking,
+
+  /// "AnJ Cloud is up to date. Installed version X."
+  upToDate,
+
+  /// "Downloading update (version X)…", until the notice or a failure.
+  downloading,
 }
 
 enum DesktopUpdatePhase {
@@ -74,6 +96,10 @@ enum DesktopUpdatePhase {
 /// the installed manager's own check); then shows one notice. Nothing is
 /// installed without **Update now**. Any failed verification discards the
 /// download and says only "Update could not be verified" in the status.
+///
+/// **Check for updates** in the app menu runs the same [check] with
+/// `manual: true`: it reports every outcome in the status line ([status])
+/// and brings back a notice dismissed with Later.
 class DesktopUpdater extends ChangeNotifier {
   DesktopUpdater({
     required this.feed,
@@ -113,6 +139,9 @@ class DesktopUpdater extends ChangeNotifier {
   /// The verified release on offer (ready, waiting, installing).
   ReleaseManifest? offered;
 
+  /// The release being downloaded (downloading).
+  ReleaseManifest? downloading;
+
   /// The server's newest release advertises a minimum version above this
   /// one (spec #37 rule 5): shown as "Update required".
   bool required = false;
@@ -129,14 +158,39 @@ class DesktopUpdater extends ChangeNotifier {
   /// "Updated to version X" once after a successful update.
   String? updated;
 
+  /// What the user's Check for updates is showing in the status line
+  /// until the notice takes over, the status is dismissed, or a failure
+  /// replaces it; [DesktopCheck.none] when the user did not ask.
+  DesktopCheck checkResult = DesktopCheck.none;
+
   Timer? _timer;
   bool _checking = false;
   bool _wasReady = false;
 
+  /// The running check or download reports its outcome (the user asked).
+  bool _reporting = false;
+
   bool get enabled => phase != DesktopUpdatePhase.off;
+
+  /// A check or download is running, or an install waits or runs: the
+  /// menu's Check for updates is disabled.
+  bool get busy =>
+      _checking ||
+      phase == DesktopUpdatePhase.downloading ||
+      phase == DesktopUpdatePhase.waiting ||
+      phase == DesktopUpdatePhase.installing;
 
   static const verifyFailed = 'Update could not be verified';
   static const installFailed = 'Update could not be installed';
+
+  // The Android item's wording (spec #28 A7, `UpdatePanel`) where it
+  // applies; the reason of a failure is [detail], as for the others.
+  static const checking = 'Checking for updates…';
+  static const checkFailed = 'Could not check for updates';
+  static const downloadFailed = 'The update could not be downloaded';
+  static const pairFirst = 'Pair this device to check for updates.';
+  static const syncNotRunning =
+      'Sync is not running: check for updates again once it has started.';
 
   File _archive(ReleaseManifest manifest) =>
       File('${directory.path}/${manifest.versionCode}.tar.gz');
@@ -207,44 +261,103 @@ class DesktopUpdater extends ChangeNotifier {
     _wasReady = ready;
   }
 
-  /// One feed check (silent: an unreachable server just waits for the next).
-  /// [scheduled]: the 6-hourly check, which brings a dismissed notice back.
-  Future<void> check({bool scheduled = false}) async {
+  /// One feed check. Automatic checks are silent (an unreachable server
+  /// just waits for the next); [manual] (the menu's Check for updates)
+  /// reports every outcome in [status]. [scheduled] (the 6-hourly check)
+  /// and [manual] bring a notice dismissed with Later back.
+  Future<void> check({bool scheduled = false, bool manual = false}) async {
     final build = installed;
+    if (build == null || phase == DesktopUpdatePhase.off) return;
+    if (manual) {
+      problem = detail = updated = null;
+      // A verified offer dismissed with Later comes back at once, also when
+      // the feed cannot be asked: the notice shows, and the status says why
+      // the check could not run.
+      if (phase == DesktopUpdatePhase.ready) dismissed = false;
+      if (!feed.ready) {
+        checkResult = DesktopCheck.none;
+        problem = feed.unavailable;
+        notifyListeners();
+        return;
+      }
+      if (phase == DesktopUpdatePhase.downloading) {
+        // Already fetching a newer release: say so and report its end.
+        _reporting = true;
+        checkResult = DesktopCheck.downloading;
+        notifyListeners();
+        return;
+      }
+      if (phase == DesktopUpdatePhase.waiting ||
+          phase == DesktopUpdatePhase.installing) {
+        // The notice already says what happens next.
+        notifyListeners();
+        return;
+      }
+      _reporting = true;
+      checkResult = DesktopCheck.checking;
+      notifyListeners();
+      // A check already running reports to the user when it ends.
+      if (_checking) return;
+    }
     if (_checking ||
-        build == null ||
         !feed.ready ||
-        phase == DesktopUpdatePhase.off ||
         phase == DesktopUpdatePhase.downloading ||
         phase == DesktopUpdatePhase.waiting ||
         phase == DesktopUpdatePhase.installing) {
       return;
     }
     _checking = true;
+    notifyListeners();
     try {
-      final latest = await feed.latest(build.target);
+      final ReleaseManifest? latest;
+      try {
+        latest = await feed.latest(build.target);
+      } on Object catch (error) {
+        // Offline, server restarting, an unreadable record: next check.
+        if (_reporting) _report(problem: checkFailed, reason: '$error');
+        return;
+      }
       // Update now may have been chosen while the server answered (review
       // M2): the files handed to the manager are never touched again.
-      if (!_mayChangeOffer) return;
+      if (!_mayChangeOffer) return _report();
       final floor = latest?.minClientVersionCode;
       required = floor != null && build.versionCode < floor;
       if (latest == null || latest.versionCode <= build.versionCode) {
         _discardOffer();
         phase = DesktopUpdatePhase.idle;
+        if (_reporting) {
+          _reporting = false;
+          checkResult = DesktopCheck.upToDate;
+        }
         notifyListeners();
         return;
       }
       if (phase == DesktopUpdatePhase.ready && latest == offered) {
         if (scheduled && dismissed) dismissed = false;
-        notifyListeners();
-        return;
+        // The notice is the answer.
+        return _report();
       }
       await _fetch(latest);
     } on Object {
-      // Offline, server restarting, an unreadable record: next check.
+      // Never thrown to the timer or the menu.
+      if (_reporting) _report(problem: checkFailed);
     } finally {
       _checking = false;
+      _reporting = false;
+      notifyListeners();
     }
+  }
+
+  /// Ends the user's check: [checkResult] goes and [problem] (with its
+  /// [reason]), if any, is the status.
+  void _report({String? problem, String? reason}) {
+    _reporting = false;
+    checkResult = DesktopCheck.none;
+    if (problem != null) {
+      this.problem = problem;
+      detail = reason;
+    }
+    notifyListeners();
   }
 
   /// Only idle or offering: never while waiting to install or installing,
@@ -264,6 +377,8 @@ class DesktopUpdater extends ChangeNotifier {
     if (refusal != null) return _unverified(refusal);
     _discardOffer();
     phase = DesktopUpdatePhase.downloading;
+    downloading = latest;
+    if (_reporting) checkResult = DesktopCheck.downloading;
     notifyListeners();
     final archive = _archive(latest);
     final manifest = _manifestFile(latest);
@@ -278,21 +393,30 @@ class DesktopUpdater extends ChangeNotifier {
       return _unverified(error.message);
     } on SelfUpdateFailure catch (error) {
       return _unverified(error.message);
-    } on Object {
+    } on Object catch (error) {
       _delete(latest);
+      downloading = null;
       phase = DesktopUpdatePhase.idle;
-      notifyListeners();
+      if (_reporting) {
+        _report(problem: downloadFailed, reason: '$error');
+      } else {
+        notifyListeners();
+      }
       return;
     }
+    downloading = null;
     offered = latest;
     dismissed = false;
     problem = detail = null;
     phase = DesktopUpdatePhase.ready;
-    notifyListeners();
+    _report();
   }
 
   void _unverified(String reason) {
     _clear();
+    _reporting = false;
+    checkResult = DesktopCheck.none;
+    downloading = null;
     offered = null;
     problem = verifyFailed;
     detail = reason;
@@ -398,16 +522,32 @@ class DesktopUpdater extends ChangeNotifier {
     };
   }
 
-  /// The status line beside sync status: a failure, "Update required"
-  /// without a verified offer, or a completed update.
+  /// The status line beside sync status: a failure, the user's Check for
+  /// updates while it runs or when it found nothing newer, "Update
+  /// required" without a verified offer, or a completed update.
   String? get status {
     if (problem != null) return problem;
+    switch (checkResult) {
+      case DesktopCheck.checking:
+        return checking;
+      case DesktopCheck.upToDate:
+        return 'AnJ Cloud is up to date. '
+            'Installed version ${installed?.version}.';
+      case DesktopCheck.downloading:
+        final release = downloading;
+        if (release != null) {
+          return 'Downloading update (version ${release.version})…';
+        }
+      case DesktopCheck.none:
+        break;
+    }
     if (required && offered == null) return 'Update required';
     return updated;
   }
 
   void dismissStatus() {
     problem = detail = updated = null;
+    checkResult = DesktopCheck.none;
     notifyListeners();
   }
 

@@ -938,6 +938,14 @@ class WorkerLoop {
         unawaited(answerFetchCommand(_stopping ? null : fetch, command, send));
         return;
       }
+      // The update feed, likewise (SC-235): queued, a check waited for the
+      // first pass of a large library (minutes) and the app's 45 s timeout
+      // dropped it until the next check six hours later.
+      if (command['action'] == 'releaseCheck' ||
+          command['action'] == 'releaseDownload') {
+        unawaited(_release(command));
+        return;
+      }
       if (command['action'] == 'background' && _inPass) {
         _arrivedDuring[command] = _passSerial;
         _arrivedAt[command] = engine.clockNow;
@@ -1497,9 +1505,29 @@ class WorkerLoop {
     }
   }
 
-  /// The update feed (spec #28 G1, spec #37). Both run beside passes and
-  /// commands instead of in the queue: a package download must not hold
-  /// sync back.
+  /// The update feed (spec #28 G1, spec #37). Checks and downloads are
+  /// answered beside passes and commands instead of in the queue (see
+  /// [run]): a package download must not hold sync back, and a pass must
+  /// not hold the update check back (SC-235). Neither depends on a queued
+  /// command: the transport is fixed for this worker (a renewed certificate
+  /// is swapped inside it), Pause does not gate it, and Stop is acted on as
+  /// it arrives. A stopping worker answers at once that it cannot.
+  Future<void> _release(Map command) async {
+    if (_stopping) {
+      send({
+        'event': 'releaseResult',
+        'request': command['request'],
+        'ok': false,
+        'message':
+            'Sync stopped before the server answered. Try again shortly.',
+      });
+      return;
+    }
+    await (command['action'] == 'releaseCheck'
+        ? _releaseCheck(command)
+        : _releaseDownload(command));
+  }
+
   Future<void> _releaseCheck(Map command) async {
     final request = command['request'];
     try {
@@ -1632,11 +1660,7 @@ class WorkerLoop {
         engine.requireStorageReady();
         // These change the root at once; while paused only intents that
         // wait for the next pass (retention, delete, finish) are recorded.
-        if (_paused &&
-            const {
-              'createFolder',
-              'renameLocal',
-            }.contains(action)) {
+        if (_paused && const {'createFolder', 'renameLocal'}.contains(action)) {
           throw const CloudFailure(
             'Sync is paused. Resume sync to change files in the local folder.',
           );
@@ -1924,10 +1948,6 @@ class WorkerLoop {
           await _trash(command);
         case 'admin':
           await _admin(command);
-        case 'releaseCheck':
-          unawaited(_releaseCheck(command));
-        case 'releaseDownload':
-          unawaited(_releaseDownload(command));
         case 'stop':
           _requestStop();
       }

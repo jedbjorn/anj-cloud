@@ -223,10 +223,12 @@ Spec #37 U-linux, decision #159. A release built from a commit whose
 and started by the installed manager, updates itself from the household
 server:
 
-1. At start (once the device is paired and the server answers) and every 6
-   hours, the app asks `GET /v1/client/releases/linux-x86_64` over its device
-   certificate. A release that is not newer than the running one (its
-   receipt's `version_code`) is ignored.
+1. At start (once the device is paired and sync is running), every 6 hours,
+   and when you choose **Check for updates** in the app menu, the app asks
+   `GET /v1/client/releases/linux-x86_64` over its device certificate. The
+   start-up check does not wait for the first sync pass, however long that
+   takes. A release that is not newer than the running one (its receipt's
+   `version_code`) is ignored.
 2. Before downloading, it verifies the manifest's Ed25519 signature against
    the public key **built into the running app**, the key id, the target and
    the version code. It then downloads the package in the background into the
@@ -234,7 +236,7 @@ server:
    streams) and has the installed manager check the exact files
    (`anj-cloud apply-update … --check`).
 3. One notice: **Update available (version X) — Update now / Later**. Later
-   hides it until the next 6-hourly check. When the server's manifest has a
+   hides it until the next 6-hourly check or the next **Check for updates**. When the server's manifest has a
    `min_client_version_code` above this version, the notice and status say
    **Update required**; sync keeps working.
 4. **Update now** waits while files are syncing or a Finish editing is still
@@ -249,9 +251,27 @@ server:
    so the new manager launches the new release). The app shows **Updated to
    version X** once.
 
-Any failed check discards the download, installs nothing and shows only
-**Update could not be verified** in the status (the reason is its tooltip and
-in `manager.jsonl`). Once the app has quit for an update, `apply-update` always
+**Check for updates** (app menu, shown only in a build that updates itself;
+disabled while a check or download runs and while an update waits or
+installs) runs the same check and always answers in the status line:
+**Checking for updates…**, **AnJ Cloud is up to date. Installed version X.**,
+**Downloading update (version X)…** (then the notice), **Could not check for
+updates** or **The update could not be downloaded** (the reason is the
+tooltip), **Update could not be verified**, or why it cannot ask: **Pair this
+device to check for updates.** / **Sync is not running: check for updates
+again once it has started.** It also brings back an offer dismissed with Later,
+even when it cannot ask the server (the notice and the reason both show). The
+automatic checks stay silent when the server cannot be reached.
+
+A release that fails verification (its manifest's signature, key id, target or
+version before the download; the downloaded package's size or SHA-256, or the
+installed manager's check, after it) is discarded: nothing is installed and the
+status shows only **Update could not be verified** (the reason is its tooltip;
+the manager's refusals are also in `manager.jsonl`). A request to the server
+that fails discards nothing: automatic checks stay silent and **Check for
+updates** shows **Could not check for updates**; a download that breaks off is
+removed and fetched again at the next check (**The update could not be
+downloaded** after Check for updates). Once the app has quit for an update, `apply-update` always
 answers and restarts it, whatever goes wrong (a refusal, a missing download, a
 full disk, an unreadable installation):
 
