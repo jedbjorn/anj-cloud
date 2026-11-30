@@ -159,6 +159,11 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
       pickup.context(certificate),
       folderDeletionQualified: true,
       listingCache: listingCache,
+      // The last advertised upload limit, known before the first response
+      // (spec #61): Add files right after launch accepts what the server does.
+      uploadLimit: int.tryParse(manifest.setting(uploadLimitSetting) ?? ''),
+      onUploadLimit: (limit) =>
+          manifest.setSetting(uploadLimitSetting, '$limit'),
     );
     final connection = RenewableCloud(
       connect(manifest.setting('certificate')!),

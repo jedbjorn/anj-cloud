@@ -109,20 +109,32 @@ class RuntimeLimitTests(unittest.IsolatedAsyncioTestCase):
     async def test_settings_get_reports_default_and_bounds(self):
         status, body = await self.operator("settings-get")
         self.assertEqual(200, status)
-        self.assertEqual({"upload_limit_bytes": 64 * MIB, "upload_limit_min_bytes": MIB,
-                          "upload_limit_max_bytes": 64 * MIB, "staging_bytes": 128 * MIB}, body)
+        self.assertEqual({"upload_limit_bytes": 250 * MIB, "upload_limit_min_bytes": MIB,
+                          "upload_limit_max_bytes": 250 * MIB, "staging_bytes": 600 * MIB}, body)
 
     async def test_out_of_range_and_non_integer_limits_are_refused_and_unchanged(self):
         for value in (0, MIB - 1, -MIB, 1.5 * MIB, float(MIB), "33554432", True, None, []):
             with self.subTest(value=value):
                 status, body = await self.operator("settings-set", upload_limit_bytes=value)
                 self.assertEqual(400, status)
-                self.assertEqual("Upload limit must be a whole number of bytes from 1 MiB to 64 MiB", body["error"])
-        status, body = await self.operator("settings-set", upload_limit_bytes=65 * MIB)
-        self.assertEqual(400, status)
-        self.assertEqual("Above 64 MiB needs large-transfer support (Feature #6)", body["error"])
-        self.assertEqual(64 * MIB, self.gateway.mutations.limit)
+                self.assertEqual("Upload limit must be a whole number of bytes from 1 MiB to 250 MiB", body["error"])
+        for value in (250 * MIB + 1, 251 * MIB):
+            with self.subTest(value=value):
+                status, body = await self.operator("settings-set", upload_limit_bytes=value)
+                self.assertEqual(400, status)
+                self.assertEqual("Above 250 MiB needs chunked uploads (Feature #6)", body["error"])
+        self.assertEqual(250 * MIB, self.gateway.mutations.limit)
         self.assertIsNone(self.registry.setting(Mutations.LIMIT_SETTING))
+
+    async def test_the_maximum_is_accepted_and_a_budget_too_small_for_it_refuses(self):
+        await self.operator("settings-set", upload_limit_bytes=8 * MIB)
+        status, body = await self.operator("settings-set", upload_limit_bytes=250 * MIB)
+        self.assertEqual((200, 250 * MIB), (status, body["upload_limit_bytes"]))
+        # Each upload reserves its length plus the 32 MiB floor; a limit the budget cannot admit is refused.
+        self.gateway.mutations.capacity = 250 * MIB
+        status, body = await self.operator("settings-set", upload_limit_bytes=240 * MIB)
+        self.assertEqual((400, "Upload limit exceeds the staging budget"), (status, body["error"]))
+        self.assertEqual(250 * MIB, self.gateway.mutations.limit)
 
     async def test_new_limit_is_advertised_at_once_and_refuses_larger_puts_before_their_body(self):
         status, body = await self.operator("settings-set", upload_limit_bytes=32 * MIB)
@@ -167,7 +179,7 @@ class RuntimeLimitTests(unittest.IsolatedAsyncioTestCase):
         change = asyncio.create_task(self.operator("settings-set", upload_limit_bytes=8 * MIB))
         await asyncio.sleep(0.1)
         self.assertFalse(change.done())
-        self.assertEqual(64 * MIB, self.gateway.mutations.limit)
+        self.assertEqual(250 * MIB, self.gateway.mutations.limit)
         self.gateway.mutations.lock.release()
         self.assertEqual(200, (await change)[0])
         self.assertEqual(8 * MIB, self.gateway.mutations.limit)
@@ -186,7 +198,7 @@ class RuntimeLimitTests(unittest.IsolatedAsyncioTestCase):
         status, body = await self.operator("status")
         self.assertEqual(200, status)
         self.assertEqual({"backend": "ready", "write_fence": {"state": "clear", "kind": None},
-                          "transition_leaves": 0, "upload_limit_bytes": 64 * MIB}, body)
+                          "transition_leaves": 0, "upload_limit_bytes": 250 * MIB}, body)
         intent = json.dumps({"kind": "share", "path": "/anj-cloud/Private Folder", "recipient": "bob"})
         for path, kind in ((intent, "share"), ("Documents/secret name.txt", "file-write"),
                            ("cleanup-unconfined-share-7", "share-cleanup"), ("provision-enrolled-root", "root-provisioning")):

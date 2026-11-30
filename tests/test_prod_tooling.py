@@ -515,7 +515,7 @@ class StackConfigurationTests(unittest.TestCase):
         environment = access["environment"]
         self.assertEqual({"ANJ_ORIGIN": "https://${ANJ_HOST:?Run deploy/prod.py setup}", "ANJ_LISTENER": "proxy-unix", "ANJ_RUN_AS": "10001",
                           "ANJ_RUN_GROUPS": "10002,10004", "ANJ_SOCKET": "/run/anj-cloud-gw/gateway.sock", "ANJ_TLS_DIR": "/run/anj-tls",
-                          "ANJ_MAX_TRANSFER_BYTES": str(64 * 2 ** 20), "ANJ_STAGING_BYTES": str(128 * 2 ** 20),
+                          "ANJ_MAX_TRANSFER_BYTES": str(250 * 2 ** 20), "ANJ_STAGING_BYTES": str(600 * 2 ** 20),
                           "ANJ_FETCH_SPOOL": "/var/lib/anj-fetch"}, environment)
         self.assertEqual(["CMD", "python", "-m", "access.health"], access["healthcheck"]["test"])
         self.assertEqual("journald", access["logging"]["driver"])

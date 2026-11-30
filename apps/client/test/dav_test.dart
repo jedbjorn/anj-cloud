@@ -1129,6 +1129,114 @@ void main() {
       expect(api.uploadLimit, 67108864);
     },
   );
+  test('the upload response wait grows with the file size, to 180 s', () {
+    const mib = 1024 * 1024;
+    expect(uploadResponseTimeout(0), const Duration(seconds: 30));
+    expect(uploadResponseTimeout(1), const Duration(seconds: 31));
+    expect(uploadResponseTimeout(4 * mib), const Duration(seconds: 31));
+    expect(uploadResponseTimeout(249 * mib), const Duration(seconds: 93));
+    expect(uploadResponseTimeout(250 * mib), const Duration(seconds: 93));
+    expect(uploadResponseTimeout(600 * mib), const Duration(seconds: 180));
+    expect(uploadResponseTimeout(1 << 40), const Duration(seconds: 180));
+  });
+  test('an upload waits its size-based time for the response; a timeout stays pending', () async {
+    final source = File('${fixture.path}/slow-answer')
+      ..writeAsBytesSync(List.filled(5000, 7));
+    handler = (request) async {
+      await request.drain<void>();
+      await Future<void>.delayed(const Duration(milliseconds: 600));
+      request.response.headers.set('etag', '"v3"');
+      request.response.statusCode = 201;
+      await request.response.close();
+    };
+    final sizes = <int>[];
+    final patient = DavCloud(
+      origin,
+      trust(),
+      uploadTimeout: (size) {
+        sizes.add(size);
+        return const Duration(seconds: 5);
+      },
+    );
+    final hasty = DavCloud(
+      origin,
+      trust(),
+      uploadTimeout: (_) => const Duration(milliseconds: 100),
+    );
+    try {
+      expect(await patient.upload('slow.bin', source, etag: null), '"v3"');
+      expect(sizes, [5000], reason: 'the wait is chosen from the file size');
+      await expectLater(
+        hasty.upload('slow.bin', source, etag: null),
+        throwsA(
+          isA<TransferInterrupted>().having(
+            (error) => error.kind,
+            'kind',
+            TransferFailure.timeout,
+          ),
+        ),
+      );
+      // Requests without a file body keep the 30 s wait.
+      await patient.mkdir('folder');
+      expect(sizes, [5000]);
+    } finally {
+      patient.close();
+      hasty.close();
+    }
+    expect(source.lengthSync(), 5000);
+  });
+  test(
+    'a remembered limit applies before any response and a new one is reported',
+    () async {
+      const remembered = 262144000;
+      final reported = <int>[];
+      var advertised = '262144000';
+      handler = (request) async {
+        await request.drain<void>();
+        request.response.headers.set('X-Anj-Upload-Limit', advertised);
+        request.response.headers.set('etag', '"v4"');
+        request.response.statusCode = 201;
+        await request.response.close();
+      };
+      final cloud = DavCloud(
+        origin,
+        trust(),
+        uploadLimit: remembered,
+        onUploadLimit: reported.add,
+      );
+      try {
+        expect(cloud.uploadLimit, remembered, reason: 'known at launch');
+        await cloud.mkdir('a');
+        expect(
+          reported,
+          isEmpty,
+          reason: 'an unchanged limit is not saved again',
+        );
+        advertised = '104857600';
+        await cloud.mkdir('b');
+        expect(cloud.uploadLimit, 104857600);
+        expect(reported, [104857600]);
+        advertised = 'garbage';
+        await cloud.mkdir('c');
+        expect(cloud.uploadLimit, 104857600);
+        expect(reported, [104857600]);
+      } finally {
+        cloud.close();
+      }
+      final failing = DavCloud(
+        origin,
+        trust(),
+        onUploadLimit: (_) => throw StateError('profile closed'),
+      );
+      try {
+        advertised = '262144000';
+        await failing.mkdir('d');
+        expect(failing.uploadLimit, 262144000, reason: 'saving is best effort');
+      } finally {
+        failing.close();
+      }
+    },
+  );
   test('an older gateway 413 (body only) still names the limit', () async {
     final source = File('${fixture.path}/old-413')..writeAsStringSync('x');
     handler = (request) async {

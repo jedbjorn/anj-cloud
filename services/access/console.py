@@ -802,9 +802,9 @@ class Console:
         self.expect(context, body, view["revision"])
         mib = body.get("upload_limit_mib")
         if type(mib) is not int or mib < view["min_mib"]:
-            raise AdminError(400, "invalid", "Choose a whole number of MiB from 1 to 64.")
+            raise AdminError(400, "invalid", "Choose a whole number of MiB from %d to %d." % (view["min_mib"], view["max_mib"]))
         if mib > view["max_mib"]:
-            raise AdminError(400, "invalid", "Above 64 MiB needs large-transfer support (Feature #6).")
+            raise AdminError(400, "invalid", "Above %d MiB needs chunked uploads (Feature #6)." % view["max_mib"])
         if mib * MIB == view["upload_limit_bytes"]:
             raise AdminError(409, "stale", "The upload limit is already %d MiB." % mib, revision=view["revision"])
         self.confirm(context, body, "settings-change", "upload-limit", view["revision"], "Change the upload limit to %d MiB?" % mib,

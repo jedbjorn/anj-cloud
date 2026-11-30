@@ -5,7 +5,7 @@ The gateway records jobs and hands them, one at a time for the whole server, to 
 checks the result with ffprobe and leaves it in the spool; the gateway imports it into the
 submitting account's Music or Videos with the submitting device's own credential, under the single
 mutation lock, as a new file, with the portable-name rule and an added-time record (decisions
-#120, #56), exactly like a client upload except that the 64 MiB client limit does not apply.
+#120, #56), exactly like a client upload except that the client upload limit does not apply.
 
 Spool protocol (version 1). The gateway owns every directory; the worker can only write inside
 `worker/` and inside the job directory it was handed. Everything read back is untrusted: sizes are

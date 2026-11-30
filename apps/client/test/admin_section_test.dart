@@ -29,6 +29,9 @@ class FakeAdmin {
   bool failDevices = false;
   String? staleOn;
 
+  /// An older gateway's settings answer without its bounds.
+  bool settingsWithoutBounds = false;
+
   Iterable<(String, String, Map<String, Object?>?)> mutations() =>
       requests.where((request) => request.$1 != 'GET');
 
@@ -48,6 +51,15 @@ class FakeAdmin {
       return const AdminResponse(500, {
         'error': 'internal',
         'message': 'Device list failed.',
+      });
+    }
+    if (method == 'GET' &&
+        settingsWithoutBounds &&
+        path == '/v1/admin/settings') {
+      return const AdminResponse(200, {
+        'upload_limit_mib': 64,
+        'upload_limit_bytes': 64 * 1024 * 1024,
+        'revision': 's1',
       });
     }
     if (method == 'GET') return AdminResponse(200, _get(path));
@@ -199,10 +211,10 @@ class FakeAdmin {
       ],
     },
     '/v1/admin/settings' => {
-      'upload_limit_mib': 64,
-      'upload_limit_bytes': 64 * 1024 * 1024,
+      'upload_limit_mib': 250,
+      'upload_limit_bytes': 250 * 1024 * 1024,
       'min_mib': 1,
-      'max_mib': 64,
+      'max_mib': 250,
       'revision': 's1',
     },
     '/v1/admin/health' => {
@@ -834,8 +846,8 @@ void main() {
     final api = FakeAdmin();
     await openAdmin(tester, api, view: AdminView.settings);
     final field = find.byKey(const ValueKey('admin-upload-limit'));
-    expect(tester.widget<TextField>(field).controller!.text, '64');
-    await tester.enterText(field, '65');
+    expect(tester.widget<TextField>(field).controller!.text, '250');
+    await tester.enterText(field, '251');
     await tester.tap(find.byKey(const ValueKey('admin-upload-limit-save')));
     await tester.pump();
     expect(find.textContaining('large-transfer support'), findsOneWidget);
@@ -850,6 +862,25 @@ void main() {
       'expect': 's1',
       'confirm': 'token-1',
     });
+  });
+
+  testWidgets('without the server bounds the upload limit allows 1 to 250', (
+    tester,
+  ) async {
+    final api = FakeAdmin()..settingsWithoutBounds = true;
+    await openAdmin(tester, api, view: AdminView.settings);
+    expect(find.text('Upload limit (MiB, 1–250)'), findsOneWidget);
+    final field = find.byKey(const ValueKey('admin-upload-limit'));
+    await tester.enterText(field, '251');
+    await tester.tap(find.byKey(const ValueKey('admin-upload-limit-save')));
+    await tester.pump();
+    expect(find.textContaining('Above 250 MiB'), findsOneWidget);
+    await tester.enterText(field, '250');
+    await tester.tap(find.byKey(const ValueKey('admin-upload-limit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('admin-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(api.mutations().last.$3?['upload_limit_mib'], 250);
   });
 
   testWidgets('a stale target refreshes the list and says so', (tester) async {

@@ -575,8 +575,11 @@ class Registry:
         """clear, dispatched (a write's outcome pending) or maintenance."""
         return self.db.execute("SELECT state FROM mutation_fence WHERE singleton=1").fetchone()[0]
 
+    def fence_state(self):
+        return self.db.execute("SELECT state FROM mutation_fence WHERE singleton=1").fetchone()[0]
+
     def mutation_ready(self):
-        return self.db.execute("SELECT state FROM mutation_fence WHERE singleton=1").fetchone()[0] == "clear"
+        return self.fence_state() == "clear"
 
     def mutation_begin(self, device, path):
         with self.db:

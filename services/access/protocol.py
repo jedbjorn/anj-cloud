@@ -22,16 +22,19 @@ MAX_XML = 2 * 1024 * 1024
 # The one upload size limit (SC-028). ANJ_MAX_TRANSFER_BYTES may override it per
 # deployment; every DAV response reports the effective value in UPLOAD_LIMIT_HEADER
 # so clients can refuse an oversized file locally instead of sending it.
-UPLOAD_LIMIT = 64 * 1024 * 1024
+UPLOAD_LIMIT = 250 * 1024 * 1024
 UPLOAD_LIMIT_HEADER = "X-Anj-Upload-Limit"
 # The owner console may change the limit at runtime within these bounds (spec #27, decision #78
-# C5). Larger values need Feature #6's large-transfer qualification.
+# C5; raised to 250 MiB by decision #210). Larger values need Feature #6's chunked transfers.
 UPLOAD_LIMIT_MIN = 1024 * 1024
-UPLOAD_LIMIT_MAX = 64 * 1024 * 1024
+UPLOAD_LIMIT_MAX = 250 * 1024 * 1024
+# The limit before decision #210: the old default and maximum. A saved limit of exactly this is
+# raised to UPLOAD_LIMIT once on upgrade; any other saved value is the owner's choice.
+UPLOAD_LIMIT_PREVIOUS = 64 * 1024 * 1024
 
 
 def size_label(size):
-    """A short human size for messages: 67108864 -> '64 MB'."""
+    """A short human size for messages: 262144000 -> '250 MB'."""
     for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
         if size >= scale:
             return "{:g} {}".format(round(size / scale, 1), unit)

@@ -109,8 +109,8 @@ class UploadLimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([], list(self.gateway.mutations.directory.iterdir()))
 
     def test_default_limit_is_the_named_constant(self):
-        self.assertEqual(64 * 1024 * 1024, UPLOAD_LIMIT)
-        self.assertEqual("64 MB", size_label(UPLOAD_LIMIT))
+        self.assertEqual(250 * 1024 * 1024, UPLOAD_LIMIT)
+        self.assertEqual("250 MB", size_label(UPLOAD_LIMIT))
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(UPLOAD_LIMIT, Mutations(self.gateway).limit)
 
