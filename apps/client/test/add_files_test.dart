@@ -549,7 +549,7 @@ void main() {
       );
     });
 
-    test('deleted in the cloud during the add: the bytes are kept', () async {
+    test('deleted in the cloud during the add: the deletion wins (spec #62)', () async {
       await cloudOnlyFolder();
       final path = await adder.addFile(
         'Documents/Cloudy',
@@ -564,9 +564,11 @@ void main() {
       for (var i = 0; i < 4; i++) {
         await engine.tick();
       }
-      // The added file stays on this device and the folder needs review.
-      expect(local(path).readAsStringSync(), 'mine');
-      expect(store.entries['Documents/Cloudy']!.conflict, isNotNull);
+      // A folder deletion beats its unsynchronized descendants: the added
+      // file goes with it, and no row is left to review.
+      expect(local(path).existsSync(), isFalse);
+      expect(store.entries.containsKey('Documents/Cloudy'), isFalse);
+      expect(store.entries.containsKey(path), isFalse);
       expect(cloud.files.containsKey(path), isFalse);
     });
   });
@@ -579,7 +581,8 @@ void main() {
       await engine.tick();
     }
     expect(cloud.files.containsKey('Documents/Receipt.pdf'), isFalse);
-    expect(store.entries['Documents/Receipt.pdf']?.status, 'deleted');
+    // Deleted means gone (spec #62): no row is kept for it.
+    expect(store.entries.containsKey('Documents/Receipt.pdf'), isFalse);
     expect(
       await adder.addFile(
         'Documents',

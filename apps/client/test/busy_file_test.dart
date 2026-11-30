@@ -328,7 +328,8 @@ void main() {
     local('Documents/new.txt').deleteSync();
     fs.busy.clear();
     await engine.tick();
-    expect(store.entries['Documents/new.txt']!.status, 'removed locally');
+    // Removed before it ever synced: simply gone (spec #62).
+    expect(store.entries.containsKey('Documents/new.txt'), isFalse);
     expect(cloud.deletes, 0);
   });
 
@@ -409,24 +410,21 @@ void main() {
 
   /// Both orders of a delete and recreate (a Paint save) racing another
   /// device's edit of the same file: an edit/edit conflict on a present file,
-  /// which Keep both resolves, never a delete/edit conflict stuck on it.
-  Future<void> keepBothResolves(String localBytes) async {
+  /// resolved by itself (spec #62), never a delete/edit conflict.
+  Future<void> resolvesItself(String localBytes) async {
+    await engine.tick();
+    await engine.tick();
     final entry = store.entries['Pictures/pic.png']!;
-    expect(entry.conflict, isNotNull);
-    expect(entry.conflict, isNot(contains('Delete/edit')));
+    expect(entry.conflict, isNull);
     expect(entry.expectedPresent, isTrue);
     expect(cloud.deletes, 0);
-    await engine.keepBoth('Pictures/pic.png');
-    await engine.tick();
-    await engine.tick();
-    expect(entry.conflict, isNull);
     expect(store.operations.values.where((o) => o.kind == 'delete'), isEmpty);
     // The other device's bytes stay under the name; this device's save is
-    // kept beside them, on disk and on the server.
+    // kept beside them as an ordinary file, on disk and on the server.
     expect(remote('Pictures/pic.png'), 'r2-other-device');
     expect(local('Pictures/pic.png').readAsStringSync(), 'r2-other-device');
     final copies = cloud.files.keys
-        .where((k) => k.startsWith('Pictures/pic.png.conflict-'))
+        .where((k) => k.startsWith('Pictures/pic (conflict '))
         .toList();
     expect(copies, hasLength(1));
     expect(remote(copies.single), localBytes);
@@ -434,7 +432,7 @@ void main() {
   }
 
   test('a recreate between passes meeting a server edit is an edit/edit '
-      'conflict that Keep both resolves', () async {
+      'conflict that resolves itself', () async {
     local('Pictures/pic.png').writeAsStringSync('p1');
     await engine.tick();
     local('Pictures/pic.png').deleteSync();
@@ -445,11 +443,11 @@ void main() {
     cloud.online = true;
     await engine.tick();
     await engine.tick();
-    await keepBothResolves('p2-local');
+    await resolvesItself('p2-local');
   });
 
   test('a recreate between the scan and the send meeting a server edit is '
-      'an edit/edit conflict that Keep both resolves', () async {
+      'an edit/edit conflict that resolves itself', () async {
     local('Pictures/pic.png').writeAsStringSync('p1');
     await engine.tick();
     local('Pictures/pic.png').deleteSync();
@@ -460,6 +458,6 @@ void main() {
     await engine.tick();
     cloud.onListing = null;
     await engine.tick();
-    await keepBothResolves('p2-local');
+    await resolvesItself('p2-local');
   });
 }

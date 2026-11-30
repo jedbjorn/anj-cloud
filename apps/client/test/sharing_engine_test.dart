@@ -359,7 +359,8 @@ void main() {
   });
 
   group('View only', () {
-    test('an edit is kept in place as a conflict and never uploaded', () async {
+    test('an edit is discarded: the cloud version comes back, never '
+        'uploaded (spec #62)', () async {
       await incomingShare(SharePermission.view);
       final before = attempts();
       local('Shared/Photos/a.txt').writeAsStringSync('my edit');
@@ -367,27 +368,29 @@ void main() {
       await engine.tick();
       expect(attempts(), before);
       final entry = store.entries['Shared/Photos/a.txt']!;
-      expect(entry.conflict, viewOnlyConflict);
-      expect(text('Shared/Photos/a.txt'), 'my edit');
+      expect(entry.conflict, isNull);
+      expect(text('Shared/Photos/a.txt'), 'owner bytes');
       expect(
         String.fromCharCodes(cloud.files['Shared/Photos/a.txt']!),
         'owner bytes',
       );
     });
 
-    test('a new file or folder is not uploaded and its bytes stay', () async {
+    test('a new file or folder is discarded, never uploaded (spec #62)',
+        () async {
       await incomingShare(SharePermission.view);
       local('Shared/Photos/new.txt').writeAsStringSync('mine');
       tree.ensureDirectory('Shared/Photos/Sub');
       await engine.tick();
       expect(cloud.uploadAttempts, 0);
       expect(cloud.directories.contains('Shared/Photos/Sub'), isFalse);
+      expect(local('Shared/Photos/new.txt').existsSync(), isFalse);
       expect(
-        store.entries['Shared/Photos/new.txt']!.conflict,
-        viewOnlyConflict,
+        Directory('${tree.root.path}/Shared/Photos/Sub').existsSync(),
+        isFalse,
       );
-      expect(store.entries['Shared/Photos/Sub']!.conflict, viewOnlyConflict);
-      expect(text('Shared/Photos/new.txt'), 'mine');
+      expect(store.entries.containsKey('Shared/Photos/new.txt'), isFalse);
+      expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
     });
 
     test(
@@ -407,37 +410,36 @@ void main() {
     );
 
     test(
-      'a rename restores the original and keeps the new name as a conflict',
+      'a rename restores the original; the new name is discarded (spec #62)',
       () async {
         await incomingShare(SharePermission.view);
         local('Shared/Photos/a.txt')
             .renameSync('${tree.root.path}/Shared/Photos/b.txt');
         await engine.tick();
+        await engine.tick();
         expect(attempts(), 0);
         expect(text('Shared/Photos/a.txt'), 'owner bytes');
-        expect(text('Shared/Photos/b.txt'), 'owner bytes');
-        expect(
-          store.entries['Shared/Photos/b.txt']!.conflict,
-          viewOnlyConflict,
-        );
+        expect(local('Shared/Photos/b.txt').existsSync(), isFalse);
+        expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
       },
     );
 
     test(
-      'an owner change meanwhile keeps the local copy (existing conflict path)',
+      'an owner change meanwhile: the owner\'s version replaces the edit '
+      '(spec #62)',
       () async {
         await incomingShare(SharePermission.view);
         local('Shared/Photos/a.txt').writeAsStringSync('my edit');
         cloud.put('Shared/Photos/a.txt', 'owner changed');
         await engine.tick();
         expect(cloud.uploadAttempts, 0);
-        expect(store.entries['Shared/Photos/a.txt']!.conflict, isNotNull);
-        expect(text('Shared/Photos/a.txt'), 'my edit');
+        expect(store.entries['Shared/Photos/a.txt']!.conflict, isNull);
+        expect(text('Shared/Photos/a.txt'), 'owner changed');
       },
     );
   });
 
-  test('downgrade turns a held change into a View only conflict; upgrade never uploads it', () async {
+  test('downgrade discards a held change (spec #62); upgrade never uploads it', () async {
     await incomingShare(SharePermission.edit);
     cloud.failUpload = true;
     local('Shared/Photos/a.txt').writeAsStringSync('held edit');
@@ -448,13 +450,14 @@ void main() {
     engine.uploads.retryAll();
     await engine.tick();
     expect(cloud.uploadAttempts, 1);
-    expect(store.entries['Shared/Photos/a.txt']!.conflict, viewOnlyConflict);
-    // Decision #80 (5): back to Can edit, the held conflict stays a conflict.
+    expect(store.entries['Shared/Photos/a.txt']!.conflict, isNull);
+    expect(text('Shared/Photos/a.txt'), 'owner bytes');
+    // Back to Can edit: nothing is left to upload.
     cloud.setShare('Shared/Photos', SharePermission.edit);
     await engine.tick();
     await engine.tick();
     expect(cloud.uploadAttempts, 1);
-    expect(store.entries['Shared/Photos/a.txt']!.conflict, viewOnlyConflict);
+    expect(store.entries['Shared/Photos/a.txt']!.conflict, isNull);
     expect(
       String.fromCharCodes(cloud.files['Shared/Photos/a.txt']!),
       'owner bytes',
@@ -559,7 +562,8 @@ void main() {
     expect(text('Shared/Unknown/a.txt'), 'bytes');
   });
 
-  test('unshare: the folder leaves sync and an unsynced edit stays in place as a conflict', () async {
+  test('unshare: the folder leaves sync with what was in it, an unsynced edit '
+      'included (spec #62: deletion wins)', () async {
     await incomingShare(SharePermission.edit);
     cloud.put('Shared/Photos/b.txt', 'second');
     await engine.tick();
@@ -577,13 +581,8 @@ void main() {
     await engine.tick();
     expect(cloud.uploadAttempts, 0);
     expect(cloud.deletes, 0);
-    // The engine's existing in-place conflict (#78 N3): the folder holding
-    // unsynchronized work, with its bytes where they were; no recovery copy.
-    expect(text('Shared/Photos/a.txt'), 'unsynced edit');
-    expect(
-      store.entries['Shared/Photos']!.conflict,
-      'Remote folder deletion meets unsynchronized descendants. Local bytes retained.',
-    );
+    expect(local('Shared/Photos/a.txt').existsSync(), isFalse);
+    expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
     expect(store.operations.values.where((o) => o.kind == 'retained'), isEmpty);
   });
 
@@ -675,10 +674,9 @@ void main() {
       await engine.tick();
       expect(engine.viewOnly('Documents/Taxes/a.txt'), isTrue);
       expect(engine.viewOnly('Documents/mine.txt'), isFalse);
-      expect(
-        store.entries['Documents/Taxes/a.txt']!.conflict,
-        viewOnlyConflict,
-      );
+      // The edit is discarded and the owner's version restored (spec #62).
+      expect(store.entries['Documents/Taxes/a.txt']!.conflict, isNull);
+      expect(text('Documents/Taxes/a.txt'), 'owner bytes');
       expect(attempts(), before + 1); // Only the user's own file.
     });
 
@@ -699,7 +697,7 @@ void main() {
       expect(cloud.deletes, 0);
       expect(store.operations.values.where((o) => o.kind == 'delete'), isEmpty);
       expect(engine.incoming.containsKey('Documents/Taxes'), isFalse);
-      expect(store.entries['Documents/Taxes/a.txt']!.expectedPresent, isFalse);
+      expect(store.entries['Documents/Taxes/a.txt']?.expectedPresent, isNot(isTrue));
       await settle();
       expect(cloud.left, ['7']);
       expect(

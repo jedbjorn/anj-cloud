@@ -218,10 +218,6 @@ void main() {
       engine.openFile('tracked.txt'),
       throwsA(isA<CloudFailure>()),
     );
-    await expectLater(
-      engine.keepBoth('tracked.txt'),
-      throwsA(isA<CloudFailure>()),
-    );
     expect(
       () => engine.setRetention('tracked.txt', Retention.local),
       throwsA(isA<CloudFailure>()),

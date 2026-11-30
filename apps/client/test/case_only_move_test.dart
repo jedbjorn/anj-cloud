@@ -602,7 +602,8 @@ void main() {
         return;
       }
       expect(transfers(), ['GET Docs/OTHER.txt']);
-      expect(store.entries['Docs/Other.txt']!.status, 'deleted remotely');
+      // Deleted means gone (spec #62): its row is not kept.
+      expect(store.entries.containsKey('Docs/Other.txt'), isFalse);
     });
 
     test('on a case-insensitive volume renames in place, never writing '

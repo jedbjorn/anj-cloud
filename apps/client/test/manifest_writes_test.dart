@@ -267,7 +267,8 @@ void main() {
         } else {
           expect(result['remote'], isNull);
           expect(result['local'], isNull);
-          expect(result['status'], 'deleted');
+          // Deleted means gone (spec #62): its row is not kept.
+          expect(result['status'], isNull);
           expect(log, [
             'upload Documents/report.txt',
             'delete Documents/report.txt',

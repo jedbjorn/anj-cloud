@@ -405,7 +405,7 @@ void main() {
     });
 
     test('renamed and edited here, edited in the cloud: the MOVE, then the '
-        'ordinary edit/edit conflict with both copies', () async {
+        'ordinary edit/edit conflict, both kept as files (spec #62)', () async {
       await library();
       rename('Docs/report.txt', 'Archive/report.txt');
       write('Archive/report.txt', 'edited here');
@@ -414,12 +414,12 @@ void main() {
       expect(cloud.calls.first, 'MOVE Docs/report.txt -> Archive/report.txt');
       expect(cloud.calls.where((c) => c.startsWith('DELETE')), isEmpty);
       final row = store.entries['Archive/report.txt']!;
-      expect(
-        row.conflict,
-        'Both versions changed. Complete copies are retained.',
+      expect(row.conflict, isNull);
+      expect(disk('Archive/report.txt'), 'edited elsewhere');
+      final aside = store.entries.keys.singleWhere(
+        (k) => k.startsWith('Archive/report (conflict '),
       );
-      expect(disk('Archive/report.txt'), 'edited here');
-      expect(row.remoteCopy, isNotNull);
+      expect(disk(aside), 'edited here');
     });
 
     test('renamed here, deleted in the cloud: kept and uploaded at its new '

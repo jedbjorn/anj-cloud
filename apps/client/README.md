@@ -232,8 +232,9 @@ in `<files>/anj-cloud` behind the documents provider and "Apps with access".
   bytes are both kept (the cloud's conflict rule decides on the next pass). Unsynced edits
   upload afterwards; nothing is downloaded again. The status line says once "Music, Videos
   and Documents are now in your phone's folders."
-- **Large files.** Above the gateway's upload limit a phone file stays on the phone and its
-  row says "Too large to upload yet".
+- **Large files.** Above the gateway's upload limit a phone file stays on the phone; its
+  badge reads "This device only (over N MB)" (spec #62: not a warning), it can be deleted,
+  and it uploads by itself if the limit grows.
 - **Settings.** The menu's **Phone folders** page shows each folder's place; **Apps with
   access** starts with "Music, Videos and Documents are in your phone's own folders. Apps
   with media or file access can use them. The approvals below cover your other folders."
@@ -544,42 +545,83 @@ the account's server trash below `anj-cloud/` (the gateway's `/trash/`
 routes, [access protocol](../../services/access/README.md#trash)) and this
 device's own trash.
 
-- **Device trash** (`lib/core/sync/device_trash.dart`). The copy a completed
-  deletion produced (the bytes it preserved, or the snapshot of a file removed
-  before it ever uploaded) becomes a `trash` record instead of a Recovery row
-  when the server cannot be shown to hold it: original path, when it entered
-  the trash, size and every staging name of the file. Spec #12's release rules
-  are unchanged where the server has a trash: a copy whose bytes equal the
-  deleted version is still released. Until a pass has seen the gateway's trash
-  routes (an older gateway, or not yet known), every deleted file keeps its
-  copy here, so Undo and Restore work from it. Every other copy of the row (a
-  replacement, eviction or conflict copy, a leftover snapshot) keeps Recover
-  and Dismiss. Rows left by earlier versions convert the same way on the first
-  pass (their clock starts then). The same bytes for the same path and
-  deletion are one entry. A pass learns `trash_days` about once a day; a copy
-  is purged at the first pass more than `trash_days` after it entered the
-  trash (7 while unknown), and released early when the live file at its path
-  holds the same bytes again.
-- **Edited, then deleted.** When the local bytes differ from the version last
-  synced, the delete trashes the server's older version; the device copy is
-  marked as the latest, and Undo and Restore use it (the server's item is left
-  to expire).
-- **Restore** of an entry restores the server item; the menu's "Restore this
-  device's copy" (and Restore of a device-only or edited entry) uses spec
-  #25's crash-safe write: original path, else `name (restored).ext`, missing
-  folders created again, never replacing anything.
+- **No device copies** (spec #62, decision #209). A deletion makes no copy on
+  the device: the server Trash is the only recovery. Device-trash entries an
+  earlier version made (`lib/core/sync/device_trash.dart`) stay listed until
+  they expire after `trash_days` (learned about once a day, 7 while unknown).
 - **Undo** cancels a delete not yet sent (the local item never left);
   otherwise it restores the server's trash items for its paths deleted since
   the delete was made (an hour of clock difference allowed) with one batch
-  request (`POST /trash/restore`), else the device copy. A name taken
-  meanwhile gets `(restored)`; an item that cannot come back stays in Trash
-  and the snackbar says so.
+  request (`POST /trash/restore`). A name taken meanwhile gets `(restored)`;
+  an item that cannot come back stays in Trash and the snackbar says so.
+  When the server Trash cannot hold the item (it was never uploaded, or the
+  gateway has no `/trash/` routes) the snackbar reads "Deleted" with no Undo,
+  and the delete still proceeds.
+- **Restore** of an entry restores the server item; a device-only entry from
+  an earlier version uses spec #25's crash-safe write: original path, else
+  `name (restored).ext`, missing folders created again, never replacing
+  anything.
 - While paused or offline only this device's trash is shown, with "Can't
   reach the server: showing only this device's trash".
 
 `tool/trash_fixture.dart`, driven by `deploy/trash_client_fixture.py`,
 proves one-step delete, both trashes and Undo against a review stack;
 `tool/android/emu_trash.py` does the same through the phone UI.
+
+## Deleted means gone, no stuck rows
+
+Spec #62 (decisions #209, #211); `lib/core/sync/sync_cleanup.dart`.
+
+- **Cleanup rule.** A row in a terminal state (`deleted`, `deleted remotely`,
+  `removed locally`, one definition: `terminalStatuses` in
+  `lib/core/state/model.dart`) is removed at the end of the pass that made it
+  terminal, with its pending work and every private name it owns (download,
+  upload snapshot, preserved, check, conflict, working copy, reservation). A
+  folder's terminal state covers its subtree. It leaves the Library, search
+  and the Recent/New chips at once; a folder-context row exists only above a
+  visible row.
+- **The private area is the only target.** Cleanup deletes only names
+  directly inside the profile's private staging folder (`<profile>/staging/`,
+  `.anj-cloud-staging-<id8>` or the legacy `.anj-cloud-<profileId>`) and, for
+  a phone folder's `phone-` name, Android's shared staging. Each name is
+  resolved through the open staging descriptor; anything else (a root path, an
+  outside path, another profile's folder, a traversal) is refused untouched,
+  and no symlink is followed: a link goes as a link, and a hard link's other
+  name keeps its bytes. Rows and records go first, with the names added to a
+  durable pending list (`cleanupPendingUnlinksV1`); a name that cannot go now
+  (an open handle on Windows) is retried next pass and never keeps its row.
+- **Deletion beats edits.** A cloud deletion removes the local file even with
+  unsynchronized edits; a local folder delete deletes the cloud folder as it
+  stands, changed or new descendants included; a folder deleted anywhere takes
+  everything beneath it. A file never uploaded is simply removed (Delete works
+  on it, with no Undo). Excluded files (`.DS_Store`, `Thumbs.db`) in a deleted
+  folder are left alone and no longer shown (`ignoredPathsV1`).
+- **Conflicts resolve themselves.** Both sides edited: the cloud version keeps
+  the name and this device's goes beside it as `<stem> (conflict <device>
+  <yyyy-mm-dd>)<ext>` (numbered on a clash), an ordinary file that syncs. A
+  type clash sets the local item aside under the same rule. An edit to a View
+  only file is discarded and the cloud version restored. A replacement of an
+  unchanged file keeps no copy; a check copy goes once used.
+- **Every row can be cleared.** "Too large" reads "This device only (over N
+  MB)", is not amber, never makes the header "Needs attention", and offers
+  Delete and Details; it uploads by itself if the limit grows. Unsupported
+  kinds (sockets, FIFOs, devices) have no row and never count as a removal.
+  Every remaining amber row offers Retry or Dismiss (Rename for a name that
+  cannot sync, Finish editing for an edit); Dismiss removes the row and leaves
+  the path alone until it changes here or in the cloud.
+- **One-time purge** (`syncFirstCleanupV1`): on the first open after the
+  upgrade, before any pass, the rule is applied to every terminal row (in
+  chunks of 200, deepest first, each committed with its progress), Recovery
+  copies of live rows go, every engine-made file in the private area that no
+  record names goes, and recorded conflicts are handed to the rules above. A
+  crash resumes on the next open; a finished purge never runs again. Totals go
+  to the client log.
+
+`tool/sync_first_seed.dart` seeds an incident-shaped profile and verifies the
+purge (row 2); `tool/sync_first_fixture.dart`, driven by
+`deploy/sync_first_client_fixture.py`, proves rows 1, 3, 4 and 5 against a
+review stack; `tool/android/emu_sync_first.py` runs rows 1 and 2 on the
+emulator (`integration_test/sync_first_android_test.dart`).
 
 ## Temporary file exclusions
 

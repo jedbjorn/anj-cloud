@@ -268,7 +268,7 @@ void main() {
         inCard('Documents/report (2).pdf', find.byTooltip('File actions')),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Details and preserved copies'));
+      await tester.tap(find.text('Details'));
       await tester.pumpAndSettle();
       final details = find.byType(AlertDialog);
       expect(

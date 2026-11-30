@@ -271,13 +271,12 @@ void main() {
     expect(broken, isTrue);
     expect(await child.exitCode.timeout(const Duration(seconds: 10)), 0);
     await engine.tick();
-    expect(entry().conflict, isNotNull);
-    expect(
-      entry().preservedCopies.map((path) => File(path).readAsStringSync()),
-      contains('raced writer bytes'),
-    );
-    expect(await engine.canRecoverLocalVariants(_path), isTrue);
-    expect(remoteHash(), hash);
+    // The written bytes are back at the path as an ordinary edit (spec #62:
+    // never a conflict or Recovery copy), and they sync.
+    expect(entry().conflict, isNull);
+    expect(entry().preservedCopies, isEmpty);
+    await engine.tick();
+    expect(remoteHash(), isNot(hash));
     expect(cloud.deletes, 0);
   });
 

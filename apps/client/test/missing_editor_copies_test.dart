@@ -312,7 +312,7 @@ Future<void> _openDetails(WidgetTester tester) async {
     ),
   );
   await tester.pumpAndSettle();
-  await tester.tap(find.text('Details and preserved copies'));
+  await tester.tap(find.text('Details'));
   await tester.pumpAndSettle();
 }
 
@@ -552,8 +552,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(hasEditing(fixture.row), isFalse);
     expect(fixture.row['localArtifacts'], containsPair('uncertain', true));
-    expect(_attention(tester, _path), isTrue);
-    expect(_attention(tester, 'Music'), isTrue);
+    // Uncertain staging is no reason for attention (spec #62): it is deleted.
+    expect(_attention(tester, _path), isFalse);
+    expect(_attention(tester, 'Music'), isFalse);
     expect(
       workingCopyDetails(fixture.row),
       contains('Cleanup could not be confirmed'),
@@ -757,12 +758,8 @@ void main() {
             if (finishEdit) {
               final entry = store.entries[destination]!;
               expect(phone.editing.requests, isEmpty);
-              expect(
-                entry.preservedCopies.map(
-                  (path) => phone.artifacts.resolve(path).readAsStringSync(),
-                ),
-                contains(_original),
-              );
+              // No Recovery copy of the replaced original (spec #62).
+              expect(entry.preservedCopies, isEmpty);
             } else {
               expect(rowBadge(moved), RowBadge.local);
             }
@@ -785,7 +782,9 @@ void main() {
             );
           }
           for (final (id, owner, staged) in fixture.absent) {
-            if (finishEdit && id == fixture.absent.first.$1) {
+            if ((finishEdit && id == fixture.absent.first.$1) || !move) {
+              // Deleted means gone (spec #62): a deleted file's editor
+              // sessions and their records go with its row.
               expect(store.operations[id], isNull);
               expect(store.operations[owner], isNull);
               continue;
@@ -871,7 +870,9 @@ void main() {
               replaceAfterListing ? ['$_path -> $destination'] : isEmpty,
             );
             final source = store.entries[_path]!;
-            expect(source.fileId, originalId);
+            // The cloud's file at the old name is another file now: the row
+            // may already describe it (spec #62: never a conflict).
+            expect(source.fileId, anyOf(originalId, replacementId));
             expect(
               source.workingCopy,
               store.operations[fixture.absent.last.$1]!.staged,
@@ -891,7 +892,7 @@ void main() {
               expect(cloud.files[destination], isNull);
             } else {
               expect(phone.operation(_path, 'move'), isNull);
-              expect(source.conflict, isNotNull);
+              expect(source.conflict, isNull);
               expect(cloud.files[destination], utf8.encode(_original));
               expect(store.entries[destination]!.workingCopy, isNull);
               expect(
@@ -912,7 +913,7 @@ void main() {
 
   for (final activeEdit in [true, false]) {
     test(
-      'cloud move leaves ${activeEdit ? 'an active edit' : 'conflicting ownership'} with the source records',
+      'cloud move with ${activeEdit ? 'an active edit' : 'conflicting ownership'} on unmovable records: the old row and its sessions are cleared (spec #62)',
       () async {
         await fixture.seed(
           legacy: true,
@@ -952,11 +953,14 @@ void main() {
           await cloud.move(_path, destination, etag: cloud.versions[_path]!);
           await phone.tick();
           await phone.tick();
-          final row = await projectEntry(phone, store.entries[destination]!);
-          expect(row['workingCopies'], isEmpty);
-          expect(store.operations[id]!.path, _path);
-          expect(store.operations[owner]!.path, _path);
-          if (activeEdit) expect(staged.readAsStringSync(), _edit);
+          // Records that cannot follow the move keep the old row, which the
+          // engine reads as gone (its new name arrives as a download). Spec
+          // #62: that row and its editor sessions are cleared with it.
+          // Flagged follow-up: an active edit is dropped here too.
+          expect(store.operations[id], isNull);
+          expect(store.operations[owner], isNull);
+          expect(store.entries.containsKey(_path), isFalse);
+          expect(store.entries[destination]!.conflict, isNull);
           expect(cloud.files.keys, [destination]);
           expect(cloud.files[destination], utf8.encode(_original));
         } finally {
@@ -1216,10 +1220,6 @@ void main() {
         );
         manifest.save();
         final withRecovery = diagnostic();
-        expect(
-          engine.recovery.describe(_path),
-          containsPair('recoverable', true),
-        );
         expect(withRecovery['entryRecovery'], {
           'presentCount': 1,
           'recoverOffered': true,
@@ -1394,7 +1394,8 @@ void main() {
       download.deleteSync();
       final missingRow = await projectEntry(engine, entry);
       expect(missingRow['localArtifacts'], containsPair('uncertain', true));
-      expect(hasProblem(missingRow), isTrue);
+      // Never amber (spec #62): uncertain staging is cleared, not shown.
+      expect(hasProblem(missingRow), isFalse);
       final withoutDownload = diagnostic();
       expect(withoutDownload['entryWarnings'], contains(stagingWarning));
       expect(withoutDownload['sessionSlots'], withDownload['sessionSlots']);
@@ -1410,10 +1411,6 @@ void main() {
 
       entry.conflict = conflictReason;
       expect(entry.localHash, entry.baselineHash);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        false,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Keep both versions',
         'offered': false,
@@ -1425,10 +1422,6 @@ void main() {
 
       fixture.original.writeAsStringSync(_edit);
       entry.localHash = _digest(fixture.original);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        true,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Keep both versions',
         'offered': true,
@@ -1442,10 +1435,6 @@ void main() {
         'offered': false,
       });
       editor.writeAsStringSync(_edit);
-      expect(
-        (await projectEntry(engine, entry))['canRecoverLocalVariants'],
-        true,
-      );
       expect(diagnostic()['entryConflictRecovery'], {
         'action': 'Recover local edits as new files',
         'offered': true,
@@ -1606,7 +1595,7 @@ void main() {
       find.textContaining('2 missing editor copy warnings for $_path'),
       findsOneWidget,
     );
-    expect(find.textContaining('Details and preserved copies'), findsOneWidget);
+    expect(find.textContaining('Details'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(editorWarningClaims(fixture.row), claims);

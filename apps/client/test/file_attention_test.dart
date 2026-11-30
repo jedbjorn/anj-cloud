@@ -31,18 +31,10 @@ Map<String, dynamic> _dir(String path, {String policy = 'local'}) => {
   'effectiveRetention': policy,
 };
 
-/// A completed local deletion whose only-on-this-device bytes were retained:
-/// the field case that made ancestors amber while the file row stayed plain.
-Map<String, dynamic> _recovered(String path, {String policy = 'local'}) =>
-    _file(
-      path,
-      status: 'removed locally',
-      policy: policy,
-      extra: {
-        'hasRecovery': true,
-        'preservedCopies': ['/private/preserved-1'],
-      },
-    );
+/// A file whose upload failed for a reason no rule resolves: amber, with
+/// Retry and Dismiss (spec #62). Recovery-copy rows no longer exist.
+Map<String, dynamic> _failed(String path, {String policy = 'local'}) =>
+    _file(path, status: 'pending: the server refused it', policy: policy);
 
 class _Controller extends ClientController {
   _Controller(super.profile);
@@ -101,7 +93,7 @@ void main() {
       ..entries = [
         _dir('Documents'),
         _dir('Documents/Taxes'),
-        _recovered('Documents/Taxes/2025-return.pdf'),
+        _failed('Documents/Taxes/2025-return.pdf'),
         _file('Documents/Taxes/2024-return.pdf'),
         _file(
           'Documents/plan.txt',
@@ -218,7 +210,15 @@ void main() {
         ]);
         // Badges and text keep their existing meaning; the folder sentence
         // stays on folders only.
-        expect(find.text('Recovery copy'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byKey(
+              const ValueKey('card:Documents/Taxes/2025-return.pdf'),
+            ),
+            matching: find.widgetWithText(Chip, 'Needs attention'),
+          ),
+          findsOneWidget,
+        );
         expect(
           find.descendant(
             of: find.byKey(const ValueKey('card:Documents/plan.txt')),

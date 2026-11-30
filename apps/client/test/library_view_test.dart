@@ -60,6 +60,13 @@ void main() {
     for (final extra in [
       {'conflict': 'changed'},
       {'finishPending': true},
+    ]) {
+      expect(needsAttention(entry('a', extra: extra)), true);
+    }
+    // Spec #62: Recovery copies and staging leftovers are no reason for
+    // attention (they no longer exist), unsupported items have no row, and
+    // a file too large for the server is "This device only".
+    for (final extra in [
       {'hasRecovery': true},
       {
         'preservedCopies': ['retained'],
@@ -67,10 +74,12 @@ void main() {
       {
         'localArtifacts': {'uncertain': true},
       },
+      {
+        'tooLarge': {'limit': 1},
+      },
     ]) {
-      expect(needsAttention(entry('a', extra: extra)), true);
+      expect(needsAttention(entry('a', extra: extra)), false);
     }
-    expect(needsAttention(entry('a', kind: 'unsupported')), true);
   });
   test(
     'collapsed folders retain full-data attention with segment boundaries',
@@ -262,7 +271,8 @@ void main() {
       libraryRows(entries, LibraryTab.home, {
         'match-folder',
       }, search: '   ').map((row) => row.path),
-      ['empty-match', 'match-folder', 'other', 'other/same.txt', 'match-link'],
+      // An unsupported item has no row (spec #62).
+      ['empty-match', 'match-folder', 'other', 'other/same.txt'],
     );
   });
   test('type-conflicted ancestor never hides matching descendants', () {
@@ -276,32 +286,25 @@ void main() {
       'a/b/edit.txt',
     ]);
   });
-  test(
-    'completed tombstones disappear while pending and recoverable rows remain',
-    () {
-      final entries = [
-        entry('deleted.txt', status: 'deleted'),
-        entry('remote.txt', status: 'deleted remotely'),
-        entry(
-          'queued.txt',
-          status: 'delete queued',
-          extra: {'syncPending': true},
-        ),
-        entry('recovery.txt', status: 'deleted', extra: {'hasRecovery': true}),
-        entry('edit.txt', status: 'deleted', extra: {'finishPending': true}),
-      ];
-      expect(libraryRows(entries, LibraryTab.home, {}).map((r) => r.path), [
-        'edit.txt',
-        'queued.txt',
-        'recovery.txt',
-      ]);
-    },
-  );
-  test('terminal deletions are never Queued; retained copies read Recovery copy', () {
+  test('completed deletions are never shown, whatever they still hold; a '
+      'queued delete is hidden until Undo (spec #62)', () {
+    final entries = [
+      entry('deleted.txt', status: 'deleted'),
+      entry('remote.txt', status: 'deleted remotely'),
+      entry('queued.txt', status: 'delete queued', extra: {'syncPending': true}),
+      entry('recovery.txt', status: 'deleted', extra: {'hasRecovery': true}),
+      entry('edit.txt', status: 'deleted', extra: {'finishPending': true}),
+      entry('live.txt'),
+    ];
+    expect(libraryRows(entries, LibraryTab.home, {}).map((r) => r.path), [
+      'live.txt',
+      'queued.txt',
+    ]);
+  });
+  test('terminal deletions are never Queued or shown', () {
     for (final status in ['deleted', 'deleted remotely', 'removed locally']) {
       final done = entry('a/$status.txt', status: status);
       expect(hasQueuedWork(done), isFalse, reason: status);
-      expect(fileBadge(done), 'Local', reason: status);
       expect(visibleInLibrary(done), isFalse, reason: status);
       final kept = entry(
         'a/$status.txt',
@@ -311,16 +314,8 @@ void main() {
           'preservedCopies': ['/private/preserved-1'],
         },
       );
-      expect(fileBadge(kept), 'Recovery copy', reason: status);
-      expect(hasQueuedWork(kept), isFalse, reason: status);
-      // A retained copy is content that now exists only on this device.
-      expect(fileBadge({...kept, 'conflict': 'late edit'}), 'Recovery copy');
-      final rows = libraryRows([kept], LibraryTab.home, {});
-      expect(rows.map((r) => r.path), ['a', 'a/$status.txt']);
-      expect(rows.every((r) => r.attention), isTrue);
-      // A deletion still being dispatched is not yet terminal, but its
-      // retained copy keeps the amber bar, and the badge agrees.
-      expect(fileBadge({...kept, 'syncPending': true}), 'Needs attention');
+      expect(visibleInLibrary(kept), isFalse, reason: status);
+      expect(libraryRows([kept], LibraryTab.home, {}), isEmpty);
     }
     expect(fileBadge(entry('q', status: 'delete queued')), 'Queued');
   });

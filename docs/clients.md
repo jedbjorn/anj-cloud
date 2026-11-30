@@ -80,7 +80,8 @@ with access, without downloading them again. Names the phone cannot hold, such a
 lookalike characters (`Why？.mp3`) and keep their names everywhere else. A file that starts on the phone stays on the phone: it uploads and keeps its own **Keep on this device**
 choice, even in a folder that is Cloud-only, until you choose Cloud-only for it. Moving a file to the phone's trash
 deletes it in AnJ Cloud too (it lands in the household trash). Files over the server's upload limit stay on the
-phone, marked "Too large to upload yet". Everything else in AnJ Cloud stays private to the app: other apps reach
+phone, marked "This device only (over N MB)"; they can be deleted, and they upload by themselves if the limit
+grows. Everything else in AnJ Cloud stays private to the app: other apps reach
 it only through the folders you approve in **Apps with access**, while any app with media or file access can use
 the three phone folders. Uninstalling AnJ Cloud leaves the files in the phone's folders; a later install links
 them up again rather than duplicating them.

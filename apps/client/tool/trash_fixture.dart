@@ -83,7 +83,7 @@ Future<void> main(List<String> args) async {
     for (final item in (await cloud.listTrash())!.items) item.path,
   };
   bool noRecoveryRow(String name) =>
-      engine.recovery.describe(path(name)) == null &&
+      !store.entries.containsKey(path(name)) &&
       !store.operations.values.any(
         (o) => o.kind == 'retained' && o.path == path(name),
       );
@@ -142,19 +142,21 @@ Future<void> main(List<String> args) async {
           !Directory('${tree.root.path}/$folder/Album').existsSync() &&
           await serverSha('unknown.txt') == null,
     );
+    // Spec #62: no row and no device copy; the server Trash is the only
+    // recovery.
     claim(
-      'no Recovery row; the unproven copy is in the device trash',
+      'no row, no Recovery row and no device copy',
       noRecoveryRow('unknown.txt') &&
           noRecoveryRow('Album/one.txt') &&
-          engine.deviceTrash.items().any((c) => c.path == path('unknown.txt')),
+          engine.deviceTrash.items().isEmpty,
     );
     final listing = await engine.trashListing();
     final entry = (listing['entries'] as List).cast<Map>().firstWhere(
       (e) => e['path'] == path('unknown.txt'),
     );
     claim(
-      'one Trash entry for the deletion, server item and device copy',
-      entry['serverId'] != null && entry['deviceId'] != null,
+      'one Trash entry for the deletion: the server item',
+      entry['serverId'] != null && entry['deviceId'] == null,
     );
 
     // AC2: Undo of a delete not yet sent.
@@ -214,10 +216,6 @@ Future<void> main(List<String> args) async {
           local('Album/two.txt').readAsStringSync() == 'two' &&
           await serverSha('Album/one.txt') == sha('one'.codeUnits),
     );
-    claim(
-      'the redundant device copy was released',
-      !engine.deviceTrash.items().any((c) => c.path == path('unknown.txt')),
-    );
 
     // A name taken meanwhile: (restored), nothing overwritten.
     local('taken.txt').writeAsStringSync('deleted bytes', flush: true);
@@ -239,8 +237,8 @@ Future<void> main(List<String> args) async {
           local('taken (restored).txt').readAsStringSync() == 'deleted bytes',
       result,
     );
-    // Edited, then deleted before any pass sent the edit: the server trashes
-    // the older version, and Undo brings back the edited bytes.
+    // Edited, then deleted before any pass sent the edit: the deletion wins
+    // (spec #62), and Undo brings back the server's version.
     local('edited.txt').writeAsStringSync('version one', flush: true);
     await settle();
     local('edited.txt').writeAsStringSync('version two', flush: true);
@@ -251,10 +249,10 @@ Future<void> main(List<String> args) async {
     ], edited['at'] as int);
     await settle();
     claim(
-      'Undo of a file edited here brings back the edit, not the older server version',
+      'Undo of a file edited here brings back the server\'s version',
       ((undoEdited['results'] as List).single as Map)['result'] == 'restored' &&
-          local('edited.txt').readAsStringSync() == 'version two' &&
-          await serverSha('edited.txt') == sha('version two'.codeUnits),
+          local('edited.txt').readAsStringSync() == 'version one' &&
+          await serverSha('edited.txt') == sha('version one'.codeUnits),
     );
     stdout.writeln(jsonEncode({'passed': true, 'claims': claims}));
   } finally {

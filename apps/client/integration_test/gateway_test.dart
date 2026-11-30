@@ -420,23 +420,20 @@ void main() {
             .writeAsStringSync('beta edit');
         await a.engine.tick();
         await b.engine.tick();
-        final conflict = b.engine.manifest.entries[filePath]!;
-        expect(conflict.conflict, isNotNull);
+        // Resolved by itself (spec #62): the cloud's version keeps the
+        // name, B's edit is an ordinary file beside it.
+        expect(b.engine.manifest.entries[filePath]!.conflict, isNull);
         expect(
           File('${b.engine.tree.root.path}/$filePath').readAsStringSync(),
-          'beta edit',
+          'alpha edit',
         );
-        expect(File(conflict.remoteCopy!).readAsStringSync(), 'alpha edit');
-        await b.engine.keepBoth(filePath);
         await cycles(b, a);
         expect(
           await remoteHash(a, filePath),
           sha256.convert('alpha edit'.codeUnits).toString(),
         );
         expect(
-          (await a.cloud.snapshot()).any(
-            (e) => e.path.startsWith('$filePath.conflict-'),
-          ),
+          (await a.cloud.snapshot()).any((e) => e.path.contains(' (conflict ')),
           isTrue,
         );
         record({

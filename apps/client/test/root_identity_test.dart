@@ -286,13 +286,14 @@ void main() {
       store.save();
     }
 
-    /// A file synced and then deleted on both sides: a tombstone row.
+    /// A file synced and then deleted on both sides. Its row goes with the
+    /// deletion (spec #62): no tombstone remains.
     Future<void> tombstone(String path) async {
       local(path).writeAsStringSync('lock');
       await engine.tick();
       local(path).deleteSync();
       await engine.tick();
-      expect(store.entries[path]!.expectedPresent, isFalse);
+      expect(store.entries[path], isNull);
       expect(cloud.files.containsKey(path), isFalse);
     }
 
@@ -351,7 +352,8 @@ void main() {
       local('Documents/a.txt').deleteSync();
       local('Documents/c.txt').deleteSync();
       local(lock).writeAsStringSync('lock again');
-      // Meanwhile another device changed c.txt: its delete must not land.
+      // Meanwhile another device changed c.txt: the deletion still wins
+      // (spec #62, decision #211).
       cloud.put('Documents/c.txt', 'remote edit');
       restart(devOffset: 4, withFsid: fsid);
       expect(acceptRoot(store, tree).outcome, RootOutcome.migrated);
@@ -365,21 +367,21 @@ void main() {
           'upload $lock If-None-Match *',
         ]),
       );
-      // c.txt changed remotely since the last sync: no delete is sent for
-      // it at all and the remote version is kept.
-      expect(calls.where((c) => c.startsWith('delete')), [
-        'delete Documents/a.txt If-Match ${etags['Documents/a.txt']}',
-      ]);
+      // c.txt changed remotely since the last sync: the deletion beats the
+      // edit, sent against the version it now has.
+      expect(
+        calls.where((c) => c.startsWith('delete')),
+        unorderedEquals([
+          'delete Documents/a.txt If-Match ${etags['Documents/a.txt']}',
+          startsWith('delete Documents/c.txt If-Match '),
+        ]),
+      );
       expect(
         String.fromCharCodes(cloud.files['Documents/b.txt']!),
         'saved later',
       );
       expect(cloud.files.containsKey('Documents/a.txt'), isFalse);
-      expect(
-        String.fromCharCodes(cloud.files['Documents/c.txt']!),
-        'remote edit',
-        reason: 'no blind delete of a version this client never saw',
-      );
+      expect(cloud.files.containsKey('Documents/c.txt'), isFalse);
       expect(scanned(), 2, reason: 'only the saved file and the new lock');
     });
 
@@ -460,14 +462,6 @@ void main() {
         'bytes changed before R',
         () async {
           local('Documents/b.txt').writeAsStringSync('older bytes');
-          observedLater();
-        },
-      ),
-      (
-        'a tombstoned path reappearing before R',
-        () async {
-          await tombstone(lock);
-          local(lock).writeAsStringSync('old lock');
           observedLater();
         },
       ),

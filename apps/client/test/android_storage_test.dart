@@ -8,11 +8,13 @@
 //
 // F2: with event-driven hashing (Android adapters) a paused observation never
 // reads file content.
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:anj_cloud/core/local/root_tree.dart';
 import 'package:anj_cloud/core/state/manifest.dart';
 import 'package:anj_cloud/core/state/model.dart';
+import 'package:anj_cloud/core/sync/sync_cleanup.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/platform/android/android_change_watchers.dart';
 import 'package:anj_cloud/platform/android/android_root_fs.dart';
@@ -168,6 +170,9 @@ void main() {
           .identity
       ..['directoryIdentity'] = fs.identity(tree.stageFd);
     store.save();
+    // A profile already past spec #62's one-time purge (which would take
+    // these rowless records as orphans): only the install recovery runs.
+    store.setSetting(SyncCleanup.purgeKey, jsonEncode({'step': 'done'}));
     final engine = SyncEngine(store, tree, FakeCloud());
     try {
       expect(store.operations.containsKey(moved.id), isFalse);

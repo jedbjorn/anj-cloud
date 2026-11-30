@@ -39,7 +39,7 @@ void main() {
     path,
   )..parent.createSync(recursive: true)).writeAsStringSync(text, flush: true);
   String digest(List<int> bytes) => sha256.convert(bytes).toString();
-  Retention? own(String path) => store.entries[path]!.override;
+  Retention? own(String path) => store.entries[path]?.override;
   Future<Map<String, dynamic>> row(String path) async =>
       Map<String, dynamic>.from(
         await projectEntry(engine, store.entries[path]!),
@@ -239,7 +239,8 @@ void main() {
         expect(local('Library/song.mp3').existsSync(), isFalse);
         engine.requestDelete('Library/song.mp3');
         await engine.tick();
-        expect(store.entries['Library/song.mp3']!.status, 'deleted');
+        // Deleted means gone (spec #62): the row, and its choice, go.
+        expect(store.entries['Library/song.mp3'], isNull);
         expect(own('Library/song.mp3'), isNull);
 
         write('Library/song.mp3', 'new song');
@@ -264,7 +265,7 @@ void main() {
       expect(local('Library/song.mp3').existsSync(), isFalse);
       cloud.remove('Library/song.mp3');
       await engine.tick();
-      expect(store.entries['Library/song.mp3']!.status, 'deleted remotely');
+      expect(store.entries['Library/song.mp3'], isNull);
       expect(own('Library/song.mp3'), isNull);
 
       cloud.put('Library/song.mp3', 'new song');
@@ -317,31 +318,29 @@ void main() {
       expect((await row('Library/new.mp3'))['releaseNote'], isNull);
     });
 
-    test('a file in conflict is not released; resolved, it is', () async {
+    test('a file in conflict resolves itself (spec #62), then is released',
+        () async {
       await synced({'Library/doc.txt': 'base'});
       write('Library/doc.txt', 'local edit');
       cloud.put('Library/doc.txt', 'remote edit');
       await engine.tick();
-      expect(store.entries['Library/doc.txt']!.conflict, isNotNull);
+      await engine.tick();
+      // The cloud's edit keeps the name; the local edit is a new file beside
+      // it under its folder's choice.
+      expect(store.entries['Library/doc.txt']!.conflict, isNull);
+      final kept = store.entries.keys.singleWhere(
+        (path) => path.startsWith('Library/doc (conflict '),
+      );
+      expect(local(kept).readAsStringSync(), 'local edit');
+      expect(String.fromCharCodes(cloud.files[kept]!), 'local edit');
       engine.setRetention('Library/doc.txt', Retention.cloud);
       await engine.tick();
-      expect(local('Library/doc.txt').readAsStringSync(), 'local edit');
-      expect((await row('Library/doc.txt'))['releaseNote'], freesAfterConflict);
-
-      await engine.keepBoth('Library/doc.txt');
       await engine.tick();
-      await engine.tick();
-      expect(store.entries['Library/doc.txt']!.conflict, isNull);
       expect(local('Library/doc.txt').existsSync(), isFalse);
       expect(
         String.fromCharCodes(cloud.files['Library/doc.txt']!),
         'remote edit',
       );
-      // The local edit stays as a new file under its folder's choice.
-      final kept = store.entries.keys.singleWhere(
-        (path) => path.startsWith('Library/doc.txt.conflict-'),
-      );
-      expect(local(kept).readAsStringSync(), 'local edit');
     });
   });
 }

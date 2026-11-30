@@ -7,10 +7,10 @@ import 'package:anj_cloud/core/sync/cloud_names.dart';
 import 'package:anj_cloud/core/sync/entry_projection.dart';
 import 'package:anj_cloud/core/sync/name_policy.dart';
 import 'package:anj_cloud/core/sync/name_rule.dart';
+import 'package:anj_cloud/core/sync/device_trash.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/core/sync/sync_schedule.dart';
 import 'package:anj_cloud/platform/native/native_root_fs.dart';
-import 'package:anj_cloud/ui/recovery_actions.dart';
 import 'package:anj_cloud/ui/trash_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -526,31 +526,6 @@ void main() {
   // No detail line names a local alias (spec #49 Overview, decision #193):
   // every fixture below differs between its cloud and local spelling.
   group('user-facing messages name the cloud spelling', () {
-    test('Dismiss confirms under the cloud name', () {
-      Map<String, dynamic> row(String path, String cloudPath) => {
-        'path': path,
-        'cloudPath': cloudPath,
-        'recoveryCopies': {
-          'paths': ['copy'],
-          'count': 1,
-          'bytes': 1,
-          'files': <Object>[],
-        },
-      };
-      final one = dismissPrompt([
-        row('Documents/report (2).pdf', 'Documents/report.pdf'),
-      ]);
-      expect(one, contains('recovery copy of report.pdf '));
-      expect(one, isNot(contains('(2)')));
-      final two = dismissPrompt([
-        row('Documents/report (2).pdf', 'Documents/report.pdf'),
-        row('Documents/a：b？.txt', 'Documents/a:b?.txt'),
-      ]);
-      expect(two, contains('Documents/report.pdf\nDocuments/a:b?.txt'));
-      expect(two, isNot(contains('(2)')));
-      expect(two, isNot(contains('？')));
-    });
-
     test('Undo reports the cloud name', () async {
       ac3Items();
       await engine.tick();
@@ -578,8 +553,8 @@ void main() {
     });
 
     test('a device-trash restore reports the cloud name', () async {
-      // An older gateway has no trash to restore from: the device keeps the
-      // deleted file's copy.
+      // A device-Trash entry an earlier version made (spec #62: deletions
+      // make none now; existing ones stay until they expire).
       cloud.trashRoutes = false;
       ac3Items();
       await engine.tick();
@@ -593,6 +568,22 @@ void main() {
         },
       ]);
       await engine.tick();
+      final kept = engine.artifacts.reserve(path, 'preserved')
+        ..writeAsStringSync('colon', flush: true);
+      engine.artifacts.complete(kept);
+      store.operations['earlier-trash'] =
+          Operation(
+              'earlier-trash',
+              deviceTrashKind,
+              path,
+              staged: engine.tree.durablePath(kept),
+            )
+            ..data = {
+              'at': DateTime.now().millisecondsSinceEpoch,
+              'size': 5,
+              'names': [engine.tree.durablePath(kept)],
+            };
+      store.save();
       final copy = engine.deviceTrash.items().singleWhere(
         (c) => c.path == path,
       );

@@ -163,7 +163,6 @@ LayoutController layoutController({
         status: 'conflict',
         extra: {
           'conflict': 'Changed here and in the cloud; both versions are kept.',
-          'canRecoverLocalVariants': true,
           'expectedPresent': true,
         },
       ),

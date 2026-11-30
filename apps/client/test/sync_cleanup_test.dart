@@ -447,6 +447,71 @@ void main() {
     });
   });
 
+  group('presentation', () {
+    Map<String, dynamic> file(String path, String status,
+            [Map<String, dynamic> extra = const {}]) =>
+        {
+          'path': path,
+          'kind': 'file',
+          'status': status,
+          'effectiveRetention': 'local',
+          ...extra,
+        };
+
+    test('a deleted folder leaves no Library or folder-context row; context '
+        'appears only above a live row', () {
+      final rows = libraryRows([
+        file('Documents/Revit content/a/b.rfa', 'deleted remotely'),
+        file('Documents/Revit content/c.rfa', 'removed locally'),
+        file('Documents/Live/kept.txt', 'current local'),
+      ], LibraryTab.home, const {});
+      expect(rows.map((r) => r.path), [
+        'Documents',
+        'Documents/Live',
+        'Documents/Live/kept.txt',
+      ]);
+      final search = libraryRows(
+        [file('Documents/gone.txt', 'deleted')],
+        LibraryTab.home,
+        const {},
+        search: 'gone',
+      );
+      expect(search, isEmpty);
+    });
+
+    test('every remaining attention row offers an action that clears it', () {
+      final rows = [
+        file('a', 'pending: forced fixture failure'),
+        file('b', 'conflict', {'conflict': 'no rule resolves this'}),
+        file('c', 'Cloud pending: staging directory changed.'),
+        file('d', 'delete pending: refused'),
+        file("e", "This name can't sync: it is reserved.", {
+          'cantSyncName': true,
+          'presentationErrors': ["This name can't sync: it is reserved."],
+        }),
+        file('f', 'current local', {'finishPending': true}),
+      ];
+      for (final row in rows) {
+        expect(needsAttention(row), isTrue, reason: row['path']);
+        final clears =
+            offersRetry(row) ||
+            offersDismiss(row) ||
+            row['cantSyncName'] == true ||
+            row['finishPending'] == true;
+        expect(clears, isTrue, reason: row['path']);
+      }
+      // Its own clearing actions instead of Dismiss.
+      expect(offersDismiss(rows[4]), isFalse);
+      expect(offersDismiss(rows[5]), isFalse);
+      // Information only: never amber, nothing to clear.
+      final tooLargeRow = file('g', tooLargeMessage(8), {
+        'tooLarge': {'limit': 8},
+      });
+      expect(needsAttention(tooLargeRow), isFalse);
+      expect(offersDismiss(tooLargeRow), isFalse);
+    });
+  });
+
   group('one-time purge', () {
     /// An incident-shaped profile in miniature: terminal rows under one
     /// folder with complete download artifacts, orphan private files, an

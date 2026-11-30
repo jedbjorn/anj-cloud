@@ -659,13 +659,21 @@ void main() {
         expect(cloud.versions['Music/same.mp3'], versionOfSame);
         expect(store.entries['Music/same.mp3']?.status, 'current local');
         expect(store.entries['Music/same.mp3']?.conflict, isNull);
-        expect(store.entries['Documents/diff.txt']?.conflict, isNotNull);
-        expect(phone('Documents/diff.txt').readAsStringSync(), 'phone version');
+        // Different content keeps both by itself (spec #62): the cloud
+        // version takes the name and the phone's is a conflict copy beside
+        // it, renamed (never overwritten) and uploaded as its own file.
+        expect(store.entries['Documents/diff.txt']?.conflict, isNull);
+        expect(phone('Documents/diff.txt').readAsStringSync(), 'cloud version');
+        final aside = store.entries.keys.singleWhere(
+          (k) => k.startsWith('Documents/diff (conflict '),
+        );
+        expect(phone(aside).readAsStringSync(), 'phone version');
+        expect(utf8.decode(cloud.files[aside]!), 'phone version');
         expect(
           utf8.decode(cloud.files['Documents/diff.txt']!),
           'cloud version',
         );
-        expect(cloud.uploads, 1);
+        expect(cloud.uploads, 2);
       },
     );
   });
@@ -980,9 +988,14 @@ void main() {
       expect(engine.message, isNot(contains(phoneFoldersMovedNotice)));
       expect(utf8.decode(cloud.files['Documents/edit.txt']!), 'unsynced edit');
       expect(cloud.files.keys, contains('Videos/v.mp4'));
-      // The phone's different file meets the cloud's: both kept.
-      expect(store.entries['Music/diff.mp3']?.conflict, isNotNull);
+      // The phone's different file meets the cloud's: both kept, as files
+      // (spec #62): the cloud's at the name, the phone's beside it.
+      expect(store.entries['Music/diff.mp3']?.conflict, isNull);
       expect(utf8.decode(cloud.files['Music/diff.mp3']!), 'cloud diff');
+      final aside = cloud.files.keys.singleWhere(
+        (k) => k.startsWith('Music/diff (conflict '),
+      );
+      expect(utf8.decode(cloud.files[aside]!), 'phone diff');
       // Only the conflict check downloads: nothing is re-downloaded.
       expect(cloud.completedDownloads - downloads, 1);
     });

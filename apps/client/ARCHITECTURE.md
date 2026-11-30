@@ -741,8 +741,8 @@ its path, pending, until the holder lets go. An open that starts after the
 quarantine fails the final unlink (`AT_NODELETEBUSY`): the remote-verified
 bytes stay in private staging, pending, and the next pass after the holder
 closes completes the release (they are not moved back to the path). A
-write between the hash and the unlink fails the release and keeps the
-written bytes as a recovery copy with a conflict (Recover). A clean release
+write between the hash and the unlink fails the release; the quarantined
+copy is then deleted from private staging (spec #62: no Recovery copies). A clean release
 frees the bytes and the remote copy is unchanged. The adapter reports
 `busyAndUnchanged` (decision #126); the Linux lease reports `lease`.
 

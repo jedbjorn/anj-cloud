@@ -239,20 +239,16 @@ void main() {
       expect(find.byKey(const ValueKey('bulk-delete')), findsNothing);
       expect(controller.batches, isEmpty);
     });
-    testWidgets('retained deletion rows cannot enter or remain in selection', (
-      tester,
-    ) async {
+    testWidgets('a completed deletion leaves the selection and the Library '
+        '(spec #62)', (tester) async {
       await select(tester);
       await tester.tap(find.byKey(const ValueKey('select-card:Folder')));
       await tester.pump();
-      controller.entries.first['status'] =
-          'deleted remotely; excluded local files retained';
-      controller.reportMessage('retained scaffold');
+      controller.entries.first['status'] = 'deleted remotely';
+      controller.reportMessage('deleted elsewhere');
       await tester.pump();
       expect(find.text('0 selected'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('select-card:Folder')));
-      await tester.pump();
-      expect(find.text('0 selected'), findsOneWidget);
+      expect(find.byKey(const ValueKey('select-card:Folder')), findsNothing);
     });
     testWidgets(
       'a replaced item leaves the selection before Delete can send it',
@@ -438,23 +434,23 @@ void main() {
         isNot(before['selectionVersion']),
       );
     });
-    test('late same-inode edits retain complete recovery bytes after queued deletion', () async {
+    test('late same-inode edits after a queued deletion: the deletion wins '
+        '(spec #62)', () async {
       final selected = target('Projects/Child/note.txt');
       final file = File('${tree.root.path}/Projects/Child/note.txt');
       file.writeAsStringSync('late unsynchronized save', flush: true);
-      // Selection validates known revisions and identity, while the established
-      // synchronization/recovery guards own content changed after the last scan.
+      // Selection validates known revisions and identity; content changed
+      // after the last scan does not stop the delete.
       expect(engine.applyBulk('delete', [selected])['accepted'], 1);
       await engine.tick();
-      // The latest bytes are in the device trash, marked as the version to
-      // restore (spec #44).
-      final copy = store.operations.values.singleWhere(
-        (op) => op.kind == 'trash' && op.path == 'Projects/Child/note.txt',
-      );
-      expect(copy.data['changed'], isTrue);
+      expect(file.existsSync(), isFalse);
+      expect(store.entries.containsKey('Projects/Child/note.txt'), isFalse);
       expect(
-        engine.artifacts.resolve(copy.staged!).readAsStringSync(),
-        'late unsynchronized save',
+        store.operations.values.where(
+          (op) => op.kind == 'trash' || op.path == 'Projects/Child/note.txt',
+        ),
+        isEmpty,
+        reason: 'no device-Trash copy, no leftover record',
       );
     });
     test('retained deleted scaffolds and stale overlapped children reject every target', () {
@@ -540,7 +536,8 @@ void main() {
       expect(ops.single.expectedEtag, store.entries['Projects']!.etag);
     });
     test(
-      'replaced local folder and missing synced version reject entire batch',
+      'a replaced local folder rejects the entire batch; an unsynced item is '
+      'accepted (spec #62)',
       () {
         final old = target('Projects/Child');
         Directory('${tree.root.path}/Projects/Child')
@@ -551,18 +548,15 @@ void main() {
           0,
         );
         expect(store.entries['Projects']!.override, isNull);
-        store.entries['Photos']!.etag = null;
-        expect(
-          engine.applyBulk('delete', [
-            target('Projects'),
-            target('Photos'),
-          ])['accepted'],
-          0,
-        );
         expect(
           store.operations.values.where((o) => o.kind == 'delete'),
           isEmpty,
         );
+        // Never uploaded: deleted here only, with no Undo.
+        store.entries['Photos']!.etag = null;
+        final unsynced = engine.applyBulk('delete', [target('Photos')]);
+        expect(unsynced['accepted'], 1);
+        expect(unsynced['undoable'], isFalse);
       },
     );
     test(

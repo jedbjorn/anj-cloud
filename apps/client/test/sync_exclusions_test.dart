@@ -608,7 +608,8 @@ void main() {
 
   for (final suffix in ['.kate.swp', '.kate-swp']) {
     test(
-      'new unobserved $suffix descendants block parent deletion using unfiltered tree',
+      'new unobserved $suffix descendants never block the parent\'s '
+      'deletion (spec #62), and are never downloaded',
       () async {
         cloud.foldersQualified = true;
         tree.ensureDirectory('Documents/Mixed');
@@ -618,19 +619,16 @@ void main() {
         cloud.put('Documents/Mixed/..env$suffix', 'previous remote recovery');
         engine.requestDelete('Documents/Mixed');
         await engine.tick();
-        expect(cloud.folderDeletes, 0);
-        expect(cloud.removed, isEmpty);
-        expect(cloud.files.containsKey('Documents/Mixed/..env$suffix'), true);
-        expect(
-          store.entries['Documents/Mixed']!.conflict,
-          contains('excluded cloud descendants'),
-        );
+        expect(cloud.folderDeletes, 1);
+        expect(store.entries.containsKey('Documents/Mixed'), isFalse);
+        expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
         expect(cloud.downloaded.where(isSyncExcluded), isEmpty);
       },
     );
   }
 
-  test('remote folder removal retains local ignored bytes without resurrection or recursive cleanup', () async {
+  test('remote folder removal leaves local ignored bytes alone, never shown '
+      'or uploaded again (spec #62)', () async {
     tree.ensureDirectory('Documents/Mixed');
     local('Documents/Mixed/wanted.txt').writeAsStringSync('wanted');
     await engine.tick();
@@ -643,10 +641,9 @@ void main() {
     await engine.tick();
     expect(swap.readAsStringSync(), 'live editor recovery');
     expect(local('Documents/Mixed/wanted.txt').existsSync(), false);
-    expect(
-      store.entries['Documents/Mixed']!.status,
-      contains('excluded local files retained'),
-    );
+    // No row left: the folder is ignored while only excluded files hold it.
+    expect(store.entries.containsKey('Documents/Mixed'), isFalse);
+    expect(store.entries.containsKey('Documents/Mixed/wanted.txt'), isFalse);
     await engine.tick();
     await engine.tick();
     expect(cloud.directories.contains('Documents/Mixed'), false);
@@ -746,7 +743,8 @@ void main() {
   });
 
   test(
-    'queued directory delete never refreshes changed excluded baselines',
+    'a queued directory delete wins over a changed excluded descendant '
+    '(spec #62)',
     () async {
       cloud.foldersQualified = true;
       tree.ensureDirectory('Documents/Changed');
@@ -758,22 +756,19 @@ void main() {
       engine.requestDelete('Documents/Changed');
       final intent = engine.operation('Documents/Changed', 'delete')!;
       final frozen = (intent.data['excludedSubtreeVersions'] as Map)[ignored];
+      expect(frozen, isNotNull);
       cloud.put(ignored, 'new metadata');
       await engine.tick();
       await engine.tick();
-      expect(cloud.folderDeletes, 0);
-      expect(String.fromCharCodes(cloud.files[ignored]!), 'new metadata');
-      expect((intent.data['excludedSubtreeVersions'] as Map)[ignored], frozen);
-      expect(
-        store.entries['Documents/Changed']!.conflict,
-        contains('excluded cloud descendants'),
-      );
+      expect(cloud.folderDeletes, 1);
+      expect(store.entries.containsKey('Documents/Changed'), isFalse);
+      expect(store.entries.values.where((e) => e.conflict != null), isEmpty);
     },
   );
 
   for (final suffix in ['.kate.swp', '.kate-swp']) {
     test(
-      'legacy parent delete without $suffix baseline stays pending rather than guessing',
+      'a legacy parent delete without a $suffix baseline proceeds (spec #62)',
       () async {
         cloud.foldersQualified = true;
         tree.ensureDirectory('Documents/Legacy');
@@ -789,12 +784,8 @@ void main() {
         );
         store.save();
         await engine.tick();
-        expect(cloud.folderDeletes, 0);
-        expect(
-          store.entries['Documents/Legacy']!.status,
-          contains('lack a known intent baseline'),
-        );
-        expect(cloud.files.containsKey('Documents/Legacy/..env$suffix'), true);
+        expect(cloud.folderDeletes, 1);
+        expect(store.entries.containsKey('Documents/Legacy'), isFalse);
       },
     );
   }

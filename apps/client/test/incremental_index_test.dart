@@ -556,7 +556,8 @@ void main() {
       local(path).writeAsStringSync('local edit!');
       await engine.tick();
       expect(engine.lastPass!.filesHashedBy['conflict'], greaterThan(0));
-      expect(store.entries[path]!.conflict, isNotNull);
+      // Resolved in the same pass (spec #62): no conflict row.
+      expect(store.entries[path]!.conflict, isNull);
     });
     test('eviction proves and guards the trusted local file', () async {
       final before = tree.native.meter.filesBy['eviction'] ?? 0;

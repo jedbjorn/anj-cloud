@@ -38,7 +38,7 @@ maintainers run them before a release with `python3 deploy/checks.py` on that se
   (OperatorReissueTests), `test_prod_tooling` (ProductionTrustTests), `test_vm_prompts_pty` (WholeInstall),
   `test_console_backend` (OccArgvTests). The list lives in `tool/ci_python_tests.py`.
 - Flutter, in `apps/client/test`: `root_identity`, `identity_shares`, `no_openssl_cli`, `edit_completion`,
-  `identity_cloud_moves`, `recover_dismiss`, `recent_new`, `incremental_index` and `device_crypto`, including the
+  `identity_cloud_moves`, `recent_new`, `incremental_index` and `device_crypto`, including the
   copies of them that `tool/android_variant_suites.sh` runs. The list lives in `ANJ_TEST_EXCLUDE` in
   `.github/workflows/ci.yml`.
 - Real devices and hosts (macOS and Windows seats, Android emulator and phone, live gateway runs) are never in CI.

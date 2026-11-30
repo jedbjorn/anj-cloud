@@ -7,6 +7,7 @@ import 'package:anj_cloud/core/local/root_tree.dart';
 import 'package:anj_cloud/core/sync/sync_engine.dart';
 import 'package:anj_cloud/platform/native/native_root_fs.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 
 import 'fakes.dart';
 import 'test_platform.dart';
@@ -382,7 +383,8 @@ void main() {
     },
   );
 
-  test('lost directory upload acknowledgement cannot adopt a possibly unrelated remote folder', () async {
+  test('lost directory upload acknowledgement: the cloud folder of that name '
+      'is the same folder (spec #62), nothing is lost', () async {
     cloud = _LostMkdirAcknowledgement();
     engine = SyncEngine(store, tree, cloud);
     await engine.createFolder('', 'Uncertain', Retention.cloud);
@@ -391,14 +393,18 @@ void main() {
     expect(store.entries['Uncertain']!.awaitingFolderUpload, true);
     reopen();
     await engine.tick();
-    expect(store.entries['Uncertain']!.conflict, isNotNull);
-    expect(local('Uncertain/local.txt').readAsStringSync(), 'retained');
-    expect(cloud.files.containsKey('Uncertain/local.txt'), false);
+    await engine.tick();
+    expect(store.entries['Uncertain']!.conflict, isNull);
+    expect(store.entries['Uncertain']!.awaitingFolderUpload, isFalse);
+    // Uploaded (then freed here: the folder is Cloud-only).
+    expect(String.fromCharCodes(cloud.files['Uncertain/local.txt']!), 'retained');
+    expect(store.entries['Uncertain/local.txt']!.etag, isNotNull);
   });
 
   for (final remoteKind in [ItemKind.directory, ItemKind.file]) {
     test(
-      'offline created folder conflicts with unknown remote $remoteKind',
+      'offline created folder meets an unknown remote $remoteKind: resolved '
+      'by itself (spec #62), nothing lost',
       () async {
         cloud.online = false;
         await engine.createFolder('', 'Collision', Retention.cloud);
@@ -411,13 +417,26 @@ void main() {
           cloud.put('Collision', 'remote preserved');
         }
         cloud.online = true;
-        await engine.tick();
-        expect(store.entries['Collision']!.conflict, isNotNull);
+        for (var i = 0; i < 4; i++) {
+          await engine.tick();
+        }
         expect(
-          local('Collision/local.txt').readAsStringSync(),
+          store.entries.values.where((e) => e.conflict != null),
+          isEmpty,
+        );
+        // A folder of that name is one folder; a file of that name keeps it
+        // and the folder made here becomes a conflict copy beside it.
+        final here = remoteKind == ItemKind.directory
+            ? 'Collision'
+            : Directory(tree.root.path)
+                  .listSync()
+                  .map((e) => p.basename(e.path))
+                  .singleWhere((n) => n.startsWith('Collision (conflict '));
+        // Uploaded (and freed here when its folder is Cloud-only).
+        expect(
+          String.fromCharCodes(cloud.files['$here/local.txt']!),
           'local preserved',
         );
-        expect(cloud.files.containsKey('Collision/local.txt'), false);
         expect(
           String.fromCharCodes(
             cloud.files[remoteKind == ItemKind.directory

@@ -1,4 +1,6 @@
-// Real-process crash fixture for staging release ordering (spec #12, rule 4).
+// Real-process crash fixture for staging release ordering (spec #12, rule 4):
+// the release of an acknowledged upload snapshot (rule 1). A deletion's
+// copies no longer go through release proofs (spec #62).
 import 'dart:convert';
 import 'dart:io';
 
@@ -39,7 +41,7 @@ Future<void> main(List<String> arguments) async {
     manifest.setSetting('staging', tree.staging.path);
     File(
       '${tree.root.path}/$target',
-    ).writeAsStringSync('deleted everywhere', flush: true);
+    ).writeAsStringSync('uploaded once', flush: true);
   } else {
     tree = RootTree(
       Directory(manifest.setting('root')!),
@@ -50,10 +52,8 @@ Future<void> main(List<String> arguments) async {
   final cloud = FixtureCloud(Directory('${fixture.path}/cloud'));
   final engine = SyncEngine(manifest, tree, cloud);
   if (fresh) {
-    await engine.tick();
-    engine.requestDelete(target);
     engine.releases.barrier = (phase, record, fd) {
-      if (phase == arguments[1] && record.data['role'] == 'preserved') {
+      if (phase == arguments[1] && record.data['role'] == 'upload') {
         File('${fixture.path}/crash.json').writeAsStringSync(
           jsonEncode({'phase': phase, 'record': record.toJson()}),
           flush: true,
