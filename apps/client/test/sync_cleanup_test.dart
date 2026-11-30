@@ -38,6 +38,48 @@ class _FolderCloud extends FakeCloud {
   }
 }
 
+/// A second name [link] for [existing]: `ln` on Linux and macOS, `mklink /H`
+/// on Windows (no elevation needed; mklink reads '/' as a switch).
+void _hardLink(String existing, String link) {
+  final result = Platform.isWindows
+      ? Process.runSync('cmd', [
+          '/d',
+          '/c',
+          'mklink',
+          '/H',
+          p.normalize(link),
+          p.normalize(existing),
+        ])
+      : Process.runSync('ln', [existing, link]);
+  expect(result.exitCode, 0, reason: '${result.stdout}${result.stderr}');
+}
+
+/// Whether this process can make symbolic links. On Windows that needs
+/// SeCreateSymbolicLinkPrivilege (elevation or Developer Mode), which the
+/// client's unelevated process does not normally have.
+final bool _canSymlink = () {
+  if (!Platform.isWindows) return true;
+  final probe = Directory.systemTemp.createTempSync('anj-link-probe-');
+  final target = File('${probe.path}/target')..writeAsStringSync('');
+  final link = Link('${probe.path}/link');
+  try {
+    link.createSync(target.path);
+    link.deleteSync();
+    return true;
+  } on FileSystemException {
+    return false;
+  } finally {
+    target.deleteSync();
+    probe.deleteSync();
+  }
+}();
+
+/// The skip reason of a symlink fixture where links cannot be made.
+Object get _symlinks => _canSymlink
+    ? false
+    : 'this Windows process cannot create symlinks '
+          '(SeCreateSymbolicLinkPrivilege: elevation or Developer Mode)';
+
 /// Spec #62: deleted means gone, no stuck rows.
 void main() {
   setUpAll(() => SyncEngine.debugTopDeleteSettleAll = Duration.zero);
@@ -174,7 +216,7 @@ void main() {
       );
       expect(file.readAsStringSync(), 'target');
       expect(File('${folder.path}/inside.txt').readAsStringSync(), 'inside');
-    });
+    }, skip: _symlinks);
 
     test('a folder in staging goes without following a link inside it', () {
       final file = File('${outside.path}/target.txt')
@@ -186,7 +228,7 @@ void main() {
       expect(folder.existsSync(), isFalse);
       expect(file.readAsStringSync(), 'target');
       expect(outside.existsSync(), isTrue);
-    });
+    }, skip: _symlinks);
 
     test('a hard link to an outside or root name: that name keeps its '
         'bytes', () {
@@ -196,8 +238,8 @@ void main() {
         ..writeAsStringSync('root bytes');
       final a = stagedName('download');
       final b = stagedName('preserved');
-      Process.runSync('ln', [elsewhere.path, a]);
-      Process.runSync('ln', [rootFile.path, b]);
+      _hardLink(elsewhere.path, a);
+      _hardLink(rootFile.path, b);
       expect(area.unlink(a), PrivateUnlink.removed);
       expect(area.unlink(b), PrivateUnlink.removed);
       expect(elsewhere.readAsStringSync(), 'outside bytes');
@@ -213,7 +255,7 @@ void main() {
         PrivateUnlink.outside,
       );
       expect(inside.readAsStringSync(), 'mine');
-    });
+    }, skip: _symlinks);
   });
 
   group('cleanup rule', () {
@@ -422,7 +464,7 @@ void main() {
       await settle();
       expect(store.entries.containsKey('$dir/pipe'), isFalse);
       expect(cloud.files.containsKey('$dir/pipe'), isFalse);
-    });
+    }, skip: Platform.isWindows ? 'Windows has no FIFOs (mkfifo)' : false);
 
     test('Dismiss removes the row and ignores the path until it changes',
         () async {
