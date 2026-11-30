@@ -106,6 +106,12 @@ Check `anj-cloud-setup status` and read `/var/log/anj-cloud-setup/upgrade-<UTC>.
 > A rollback to a release before Trash leaves the Nextcloud setting in place and continues without the
 > gateway's Trash routes; clients then show only each device's own trash.
 
+> **The release with 250 MB uploads** raises the per-file upload limit from 64 MiB to 250 MiB and the
+> gateway's upload staging budget from 128 MiB to 600 MiB (two uploads at the limit at once; a third waits and
+> retries). A limit saved in the console is kept, except exactly 64 MiB, the old default and maximum, which the
+> gateway raises to 250 MiB once on its first start (one `upload-limit-raised` line in its log). Uploads no
+> longer hold other devices' changes while they arrive. Larger files keep "Too large for the server".
+
 > **Data migrations are not reversible by a release rollback.** A newer Nextcloud image or gateway registry
 > migration can make data incompatible with the previous release. Neither automatic fallback nor
 > `upgrade --rollback` can undo that data change. Review the target release for such migrations and make a
