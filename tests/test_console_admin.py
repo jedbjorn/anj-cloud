@@ -279,7 +279,7 @@ class ConfirmationTests(AdminCase):
                 self.assertTrue(prompt["title"] and prompt["effect"])
         self.assertEqual([], self.backend.calls)
         self.assertEqual("issued", self.registry.invitation(invitation["id"])["state"])
-        self.assertEqual(64 * MIB, self.gateway.mutations.limit)
+        self.assertEqual(250 * MIB, self.gateway.mutations.limit)
 
     async def test_stale_revision_is_409_and_returns_the_current_one(self):
         expect = await self.revision_of("devices", "id", self.amy_id)
@@ -478,14 +478,18 @@ class ActionTests(AdminCase):
 
     async def test_upload_limit_change_is_confirmed_and_applied_at_runtime(self):
         expect = (await self.call("GET", "/v1/admin/settings"))[1]["revision"]
-        for value, message in ((0, "Choose a whole number of MiB from 1 to 64."), (65, "Above 64 MiB needs large-transfer support (Feature #6)."),
-                               (1.5, "Choose a whole number of MiB from 1 to 64."), ("32", "Choose a whole number of MiB from 1 to 64.")):
+        for value, message in ((0, "Choose a whole number of MiB from 1 to 250."), (251, "Above 250 MiB needs chunked uploads (Feature #6)."),
+                               (1.5, "Choose a whole number of MiB from 1 to 250."), ("32", "Choose a whole number of MiB from 1 to 250.")):
             status, reply = await self.call("PUT", "/v1/admin/settings", "sam", {"upload_limit_mib": value, "expect": expect})
             self.assertEqual((400, message), (status, reply["message"]))
         status, reply = await self.confirmed("PUT", "/v1/admin/settings", {"upload_limit_mib": 32, "expect": expect})
         self.assertEqual((200, 32), (status, reply["upload_limit_mib"]))
         self.assertEqual(32 * MIB, self.gateway.mutations.limit)
         self.assertEqual("settings-change", self.audit()[-1]["action"])
+        expect = reply["revision"]
+        status, reply = await self.confirmed("PUT", "/v1/admin/settings", {"upload_limit_mib": 250, "expect": expect})
+        self.assertEqual((200, 250, 250), (status, reply["upload_limit_mib"], reply["max_mib"]))
+        self.assertEqual(250 * MIB, self.gateway.mutations.limit)
 
     async def test_audit_covers_refusals_pages_and_never_carries_secrets(self):
         device, created, pending = await self.enroll()

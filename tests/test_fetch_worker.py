@@ -377,7 +377,7 @@ class ComposeTests(unittest.TestCase):
         prod = self.load("compose.prod.json")
         self.assertEqual("anj-fetch", prod["networks"]["fetch"]["driver_opts"]["com.docker.network.bridge.name"])
         self.assertEqual("10002,10004", prod["services"]["access"]["environment"]["ANJ_RUN_GROUPS"])
-        self.assertEqual("67108864", prod["services"]["access"]["environment"]["ANJ_MAX_TRANSFER_BYTES"])  # client limit unchanged
+        self.assertEqual("262144000", prod["services"]["access"]["environment"]["ANJ_MAX_TRANSFER_BYTES"])  # the client limit (decision #210)
 
     def test_backups_exclude_the_fetch_volumes(self):
         text = (ROOT / "deploy/backup.py").read_text()

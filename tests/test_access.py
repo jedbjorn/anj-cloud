@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestServer
 from aiohttp.test_utils import TestClient
 from aiohttp import ClientSession, DummyCookieJar
 from deploy.access_operator import Operator
-from services.access.mutations import Mutations
+from services.access.mutations import STAGING_FLOOR, Mutations
 
 
 def csr():
@@ -212,7 +212,7 @@ class BackendIsolationTests(unittest.IsolatedAsyncioTestCase):
             request = SimpleNamespace(method="PUT", content_length=mutations.limit + 1)
             with self.assertRaises(web.HTTPRequestEntityTooLarge) as caught:
                 await mutations.run(request, device, "Documents/large", {})
-            self.assertEqual({"error": "transfer_limit", "message": "Upload is too large for this server (limit 64 MB).",
+            self.assertEqual({"error": "transfer_limit", "message": "Upload is too large for this server (limit 250 MB).",
                               "actual_bytes": mutations.limit + 1, "max_bytes": mutations.limit}, json.loads(caught.exception.text))
             self.assertTrue(registry.mutation_ready())
             self.assertEqual([], list(mutations.directory.iterdir()))
@@ -362,7 +362,9 @@ class BackendIsolationTests(unittest.IsolatedAsyncioTestCase):
                 mutations.register(task, device["id"])
                 task.add_done_callback(mutations.finished)
                 await asyncio.wait_for(staged.wait(), 5)
-                self.assertTrue(mutations.lock.locked())
+                # Spec #61: the body arrives without the write lock, holding a staging reservation.
+                self.assertFalse(mutations.lock.locked())
+                self.assertEqual((1, 4096 + STAGING_FLOOR), (mutations.receiving, mutations.reserved))
                 registry.disable(device["id"])
                 self.assertEqual([task], mutations.cancel_unsubmitted(device["id"]))
                 with self.assertRaises(asyncio.CancelledError):
@@ -370,6 +372,7 @@ class BackendIsolationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(1, len(files))
                 self.assertTrue(files[0].closed)
                 self.assertFalse(mutations.lock.locked())
+                self.assertEqual((0, 0), (mutations.receiving, mutations.reserved))
                 self.assertTrue(registry.mutation_ready())
                 self.assertEqual([], list(mutations.directory.iterdir()))
             registry.db.close()

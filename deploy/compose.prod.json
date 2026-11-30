@@ -92,7 +92,7 @@
         "NEXTCLOUD_TRUSTED_DOMAINS": "${ANJ_TRUSTED_DOMAINS:?Run deploy/prod.py setup}",
         "REDIS_HOST": "redis",
         "PHP_MEMORY_LIMIT": "256M",
-        "PHP_UPLOAD_LIMIT": "64M",
+        "PHP_UPLOAD_LIMIT": "256M",
         "APACHE_BODY_LIMIT": "8590983168"
       },
       "secrets": [
@@ -181,8 +181,8 @@
         "ANJ_LISTENER": "proxy-unix",
         "ANJ_SOCKET": "/run/anj-cloud-gw/gateway.sock",
         "ANJ_TLS_DIR": "/run/anj-tls",
-        "ANJ_MAX_TRANSFER_BYTES": "67108864",
-        "ANJ_STAGING_BYTES": "134217728",
+        "ANJ_MAX_TRANSFER_BYTES": "262144000",
+        "ANJ_STAGING_BYTES": "629145600",
         "ANJ_RUN_AS": "10001",
         "ANJ_RUN_GROUPS": "10002,10004",
         "ANJ_FETCH_SPOOL": "/var/lib/anj-fetch"

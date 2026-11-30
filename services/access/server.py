@@ -622,7 +622,18 @@ class Gateway:
                 mutation = asyncio.create_task(self.mutations.run(request, device, relative, headers, limit, destination))
                 self.mutations.register(mutation, device["id"])
                 mutation.add_done_callback(self.mutations.finished)
-                return await asyncio.shield(mutation)
+                try:
+                    return await asyncio.shield(mutation)
+                except web.HTTPException as refusal:
+                    if request.method != "PUT" or request.content.is_eof():
+                        raise
+                    # A refusal before the body was read (a full staging budget): answer and
+                    # close instead of draining the unread body, as refuse_oversized does.
+                    refusal.headers["Connection"] = "close"
+                    await refusal.prepare(request)
+                    await refusal.write_eof()
+                    request.protocol.force_close()
+                    return refusal
             if request.method in {"PROPFIND", "MKCOL", "OPTIONS", "MOVE", "DELETE", "GET", "HEAD"}:
                 body = await request.read()
                 if request.method == "PROPFIND" and body:
@@ -732,6 +743,7 @@ class Gateway:
         if action == "activity":
             return web.json_response({"active": {key: len(value) for key, value in self.active.items()},
                                       "mutations": len(self.mutations.tasks), "mutation_lock": self.mutations.lock.locked(),
+                                      "uploads_receiving": self.mutations.receiving, "staging_reserved_bytes": self.mutations.reserved,
                                       "write_fence": self.registry.db.execute("SELECT state FROM mutation_fence WHERE singleton=1").fetchone()[0]})
         if action == "fence":
             fence = dict(self.registry.db.execute("SELECT * FROM mutation_fence WHERE singleton=1").fetchone())
