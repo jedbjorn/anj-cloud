@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import pwd
 import secrets
 import subprocess
 import sys
@@ -71,6 +72,8 @@ async def main():
 
     OUT.mkdir(parents=True, exist_ok=True)
     stack = Stack(args.project, args.port)
+    # anj-emu-run points HOME at the Android toolchain; Docker needs the user's.
+    stack.environment["HOME"] = pwd.getpwuid(os.getuid()).pw_dir
     stack.check()
     stack.accounts()
     operator = Operator(stack)
@@ -102,30 +105,43 @@ async def main():
         adb("shell", f"run-as {PKG} sh -c 'cat > files/f29/config.json'", data=json.dumps(config).encode())
         adb("logcat", "-c")
         start()
-        wait_for(lambda: "F29 row2 chunk" in logcat() or "Some tests failed" in logcat(), 1500, "the purge's first chunk")
-        wait_for(lambda: not running(), 120, "the app to die")
-        first = logcat()
-        (OUT / "first-start.log").write_text(first)
-        verdict["killed"] = "SIGKILL" in first
-        if "Some tests failed" in first:
+        try:
+            wait_for(lambda: "F29 row2 chunk" in logcat() or "Some tests failed" in logcat(), 2400,
+                     "the purge's first chunk")
+        finally:
+            (OUT / "first-start.log").write_text(logcat())
+        if "F29 row2 chunk" not in logcat():
             raise RuntimeError("the first start failed; see first-start.log")
-        adb("logcat", "-c")
-        start()
-        wait_for(lambda: "All tests passed!" in logcat() or "Some tests failed" in logcat() or not running(),
-                 900, "the second start's verdict")
+        verdict["killed"] = "SIGKILL" in logcat()
+        # Android may relaunch the killed app by itself (the second start);
+        # otherwise it is started here.
+        wait_for(lambda: "F29 phase killed" in logcat() or not running(), 180, "the kill")
+        if "F29 phase killed" not in logcat():
+            start()
+        try:
+            wait_for(lambda: "F29-RESULT" in logcat() or "Some tests failed" in logcat(), 900,
+                     "the second start's verdict")
+            time.sleep(5)
+        finally:
+            (OUT / "both-starts.log").write_text(logcat())
         second = logcat()
-        (OUT / "second-start.log").write_text(second)
         result = [line.split("F29-RESULT ", 1)[1] for line in second.splitlines() if "F29-RESULT " in line]
         verdict["row2"] = json.loads(result[-1]) if result else None
-        verdict["passed"] = "All tests passed!" in second and verdict["killed"]
+        verdict["row1"] = [line.split("F29 ", 1)[1] for line in second.splitlines() if "F29 row1" in line]
+        verdict["passed"] = ("F29 row1 PASS" in second and "Some tests failed" not in second
+                             and "F29-RESULT" in second and verdict["killed"]
+                             and verdict["row2"] is not None and verdict["row2"].get("failed") is None)
         listing = adb("shell", "ls", "-laR", "/storage/emulated/0/Music", "/storage/emulated/0/Movies",
                       "/storage/emulated/0/Documents", "/storage/emulated/0/Android/media/" + PKG, check=False)
         (OUT / "phone-folders.txt").write_text(listing)
     finally:
         (OUT / "verdict.json").write_text(json.dumps(verdict, indent=1))
         adb("logcat", "-d", check=False, timeout=60)
-        adb("shell", "sh", "-c",
-            f"rm -rf /storage/emulated/0/Music/anj-f29-*{nonce}* /storage/emulated/0/Movies/anj-f29-*{nonce}* "
+        # The app owns what it wrote in shared storage; the shell user cannot remove it. The emulator image
+        # is userdebug: as root, only this run's names go.
+        adb("root", check=False)
+        adb("wait-for-device", check=False)
+        adb("shell", f"rm -rf /storage/emulated/0/Music/anj-f29-*{nonce}* /storage/emulated/0/Movies/anj-f29-*{nonce}* "
             f"/storage/emulated/0/Documents/anj-f29-*{nonce}* /storage/emulated/0/Download/anj-f29-*{nonce}*",
             check=False)
         adb("uninstall", PKG, check=False)

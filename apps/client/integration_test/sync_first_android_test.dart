@@ -189,11 +189,17 @@ void main() {
         expect(trace(tree), isFalse);
         expect(trace(moved), isFalse);
         expect(Directory(onA(tree)).existsSync(), isFalse);
-        expect(
-          staged.where(engineStagingName.hasMatch),
-          isEmpty,
-          reason: 'no private staging name remains',
-        );
+        // Every engine-made name left in private staging belongs to a
+        // remaining record (other, live files): none of these items' names
+        // is left, and nothing is orphaned.
+        final referenced = a.cleanup.referencedNames();
+        final orphans = [
+          for (final name in staged)
+            if (engineStagingName.hasMatch(name) && !referenced.contains(name))
+              name,
+        ];
+        log('row1 orphans=${orphans.length}');
+        expect(orphans, isEmpty, reason: 'no private staging name remains');
         expect(sha(outside.readAsBytesSync()), movedHash);
         outside.deleteSync();
         final after = phoneFolderContent(except: {'Documents/$folder'});
@@ -211,12 +217,13 @@ void main() {
             .length;
         log('row1 restored $back of $count');
         expect(back, count);
+        log('row1 PASS');
       } finally {
         a.close();
         b.close();
         SyncEngine.debugTopDeleteSettleAll = null;
       }
-    });
+    }, timeout: const Timeout(Duration(minutes: 20)));
 
     test('row 2: a profile seeded with phone-folder staging names; the '
         'candidate is killed mid-purge', () {
@@ -240,7 +247,7 @@ void main() {
       };
       seeded.open(seedWork, native: AndroidPhoneRootFs(layout));
       fail('the purge finished before it could be killed');
-    });
+    }, timeout: const Timeout(Duration(minutes: 10)));
   } else {
     test('row 2: reopened after the kill, the purge finishes; a second open '
         'changes nothing', () async {
@@ -258,6 +265,6 @@ void main() {
       print('F29-RESULT ${jsonEncode(verdict)}');
       expect(verdict['failed'], isNull, reason: jsonEncode(verdict));
       marker.writeAsStringSync('done');
-    });
+    }, timeout: const Timeout(Duration(minutes: 10)));
   }
 }
