@@ -166,23 +166,30 @@ Future<void> main(List<String> args) async {
     );
 
     // ---------------------------------------------------------------- Row 1
+    // Device B makes the tree; A downloads it, so A's private staging holds
+    // the downloads' names (hard links, where installs link).
     const files = 200;
     for (var i = 0; i < files; i++) {
-      a.file(path('Tree/sub ${i % 10}/file $i.txt'))
+      b.file(path('Tree/sub ${i % 10}/file $i.txt'))
         ..parent.createSync(recursive: true)
         ..writeAsStringSync('row 1 file $i\n' * 4);
     }
     final moved = path('moved out.txt');
-    a.file(moved).writeAsStringSync('moved out bytes\n' * 64, flush: true);
+    b.file(moved).writeAsStringSync('moved out bytes\n' * 64, flush: true);
+    await b.settle(3);
+    await a.settle(2);
     final movedHash = sha(a.file(moved).readAsBytesSync());
-    await a.settle(3);
-    await b.settle(2);
-    final onB = Directory('${b.tree.root.path}/${path('Tree')}')
+    final onA = Directory('${a.tree.root.path}/${path('Tree')}')
         .listSync(recursive: true)
         .whereType<File>()
         .length;
-    claim('row 1: the 200-file tree synced to device B', onB == files, onB);
+    claim('row 1: the 200-file tree synced to device A', onA == files, onA);
     final stagingBefore = a.staging().length;
+    claim(
+      'row 1: A holds private download names for them',
+      stagingBefore >= files,
+      stagingBefore,
+    );
     // Device B deletes the folder in the cloud.
     delete(b, [path('Tree')]);
     await b.settle(1);
