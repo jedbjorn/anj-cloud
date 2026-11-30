@@ -92,7 +92,7 @@ Check `anj-cloud-setup status` and read `/var/log/anj-cloud-setup/upgrade-<UTC>.
 > **The release with the media fetch worker** adds two containers (`fetch-net` and `fetch`, 544 MiB of
 > memory limits), two volumes (the fetch spool and the worker's tools; neither is backed up), a `forward`
 > chain in the VM firewall for the worker's bridge `anj-fetch`, and raises Nextcloud's internal request-body
-> limit to 8 GiB for the server's own imports (clients keep the 64 MiB upload limit). Setup's converge
+> limit to 8 GiB for the server's own imports (clients keep their own upload limit). Setup's converge
 > step applies the firewall change during the upgrade. The worker needs outbound HTTPS (see
 > [requirements.md](requirements.md)); without it, downloads fail and nothing else is affected.
 
