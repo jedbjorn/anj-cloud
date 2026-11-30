@@ -98,7 +98,8 @@ async def main():
         adb("shell", "appops", "set", PKG, "MANAGE_EXTERNAL_STORAGE", "allow")
         adb("reverse", f"tcp:{args.port}", f"tcp:{args.port}")
         adb("shell", "run-as", PKG, "mkdir", "-p", "files/f29")
-        adb("shell", "run-as", PKG, "sh", "-c", "cat > files/f29/config.json", data=json.dumps(config).encode())
+        # adb shell joins its arguments into one command line: quote the redirect for run-as's shell.
+        adb("shell", f"run-as {PKG} sh -c 'cat > files/f29/config.json'", data=json.dumps(config).encode())
         adb("logcat", "-c")
         start()
         wait_for(lambda: "F29 row2 chunk" in logcat() or "Some tests failed" in logcat(), 1500, "the purge's first chunk")

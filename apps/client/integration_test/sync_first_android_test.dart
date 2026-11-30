@@ -92,7 +92,6 @@ void main() {
           ..parent.createSync(recursive: true)
           ..writeAsStringSync('the user\'s own bytes in $top\n' * 40);
       }
-      final before = phoneFolderContent(except: {'Documents/$folder'});
       SecurityContext context(String name) {
         final keys = config[name] as Map<String, dynamic>;
         return SecurityContext(withTrustedRoots: false)
@@ -130,6 +129,11 @@ void main() {
       try {
         await a.tick();
         await b.tick();
+        await a.tick();
+        // Everything in the phone folders once the first sync settled; the
+        // run below must leave it all as it is.
+        final before = phoneFolderContent(except: {'Documents/$folder'});
+        log('row1 phone folders hold ${before.length} files before the run');
         String onA(String path) => seeded.onDisk(a.tree, path);
         final tree = '$folder/Tree';
         const count = 200;
