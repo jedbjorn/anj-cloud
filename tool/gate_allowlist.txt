@@ -1,0 +1,55 @@
+# Lines exempt from the identifier scan: <path regex><TAB><line regex>.
+# Keep this list short and each entry specific: anchor the path and the whole line, so that an
+# entry exempts the one line it was reviewed for and stops matching when that line changes.
+# A file or directory name is checked as a line of its own path: to exempt a name, give the
+# path in both columns.
+# Bytes of a binary file have no lines: to exempt a chance match, give the path and the kind
+# the check printed, for example ^docs/images/a\.png$<TAB>^household account in binary content$
+# This file and tool/approved_binaries.txt are still checked for a household's own values.
+# Class name of the host-side qualification driver (a code identifier, not a household name)
+^deploy/backup_qualify\.py$	^\s*class Halo:$
+^deploy/backup_qualify\.py$	^\s*halo = Halo\(B\.Runner\(\), halo_vm=args\.halo_vm, scratch_share=args\.scratch_share, evidence=args\.evidence\)$
+^tests/test_backup\.py$	^\s*return Q\.Halo\(self\.runner\(\*\*options\), halo_vm="/opt/halo\-vm\.sh", scratch_share=self\.temp / "share",$
+^tests/test_backup\.py$	^\s*halo = Q\.Halo\(Runner\(\), halo_vm="h", scratch_share=self\.temp, evidence=self\.temp / "e"\)$
+# The export's own list of engine and agent paths.
+^tool/export_gate\.py$	^\s*ENGINE_PATHS = \("sc", "CLAUDE\.md", "AGENTS\.md", "opencode\.json", "\.sc\-state", "\.subfloor", "\.super\-coder", "\.claude",$
+^tool/export_public\.sh$	^\s*\.sc\-state/ \.subfloor/ \.super\-coder/ \.claude/ \.agents/ \.opencode/ shared/ specs_sc/ docs_sc/$
+# Exact source lines for certificate OIDs, public resolver and routing constants, and code syntax.
+^apps/client/android/app/src/main/kotlin/cloud/anj/anj_cloud/AddFilesChannel\.kt$	^\s*if \(clip != null\) for \(i in 0 until clip\.itemCount\) clip\.getItemAt\(i\)\.uri\?\.let\(::add\)$
+^apps/client/android/app/src/main/kotlin/cloud/anj/anj_cloud/AddFilesChannel\.kt$	^\s*if \(isEmpty\(\)\) data\.data\?\.let\(::add\)$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const commonName = '2\.5\.4\.3';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const basicConstraints = '2\.5\.29\.19';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const keyUsage = '2\.5\.29\.15';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const extendedKeyUsage = '2\.5\.29\.37';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const subjectAltName = '2\.5\.29\.17';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*static const nameConstraints = '2\.5\.29\.30';$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.3': 'CN',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.6': 'C',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.7': 'L',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.8': 'ST',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.10': 'O',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.11': 'OU',$
+^apps/client/lib/core/gateway/device_crypto\.dart$	^\s*'2\.5\.4\.9': 'STREET',$
+^apps/client/test/device_crypto_test\.dart$	^\s*'\$\{leafBase\}extendedKeyUsage=clientAuth\\n1\.2\.3\.4=critical,ASN1:NULL\\n',$
+^apps/client/test/device_crypto_test\.dart$	^\s*'\$\{leafBase\}extendedKeyUsage=clientAuth\\n1\.2\.3\.4=ASN1:NULL\\n',$
+^deploy/fetch_fixture\.py$	^\s*hostlan = subprocess\.run\(\["sh", "\-c", "ip \-4 route get 1\.1\.1\.1 \| grep \-o 'src \[0\-9\.\]\*' \| cut \-d' ' \-f2"\], capture_output=True,$
+^deploy/golive\.py$	^\s*PUBLIC_RESOLVERS = \("1\.1\.1\.1", "8\.8\.8\.8"\)$
+^deploy/vm/bootstrap\.py$	^\s*code, out, _ = self\.system\.read\(\["ip", "\-j", "\-4", "route", "get", "1\.1\.1\.1"\]\)$
+^deploy/vm/bootstrap\.py$	^\s*if not current or \(guide\.ipv4_for\(current\) or current\) == admin:     \# ::ffff:a\.b\.c\.d is a\.b\.c\.d$
+^deploy/vm/guide\.py$	^\s*IPv4\-mapped IPv6 address \(::ffff:a\.b\.c\.d\); None for a real IPv6 address\."""$
+^deploy/vm/qualify\.py$	^\s*delivered = sums\[::2\] == \[hashlib\.sha256\(\(self\.handoff\[key\] \+ "\\n"\)\.encode\(\)\)\.hexdigest\(\) for key in \("token", "topic"\)\]$
+^deploy/vm/qualify\.py$	^\s*"admin=ddns\.HaproxyAdmin\(\)\\nout=\{'apply':ddns\.apply_household\('1\.1\.1\.1'\)\}\\n"$
+^deploy/vm/qualify\.py$	^\s*no_app and code == 0 and result\.get\("runtime"\) == \["1\.1\.1\.1"\] and result\.get\("listed"\)$
+^deploy/vm/qualify\.py$	^\s*and result\.get\("runtime_after"\) == \["1\.1\.1\.1"\] and acl == "1\.1\.1\.1" and delivered$
+^services/fetch/guard\.py$	^\s*"192\.0\.0\.0/24", "192\.0\.2\.0/24", "192\.88\.99\.0/24", "192\.168\.0\.0/16", "198\.18\.0\.0/15", "198\.51\.100\.0/24",$
+^services/fetch/guard\.py$	^\s*PRIVATE6 = \("::/127", "::ffff:0:0/96", "64:ff9b::/96", "64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32",$
+^services/fetch/presets\.py$	^\s*if ip in ipaddress\.ip_network\("64:ff9b::/96"\) and not public_address\(str\(ipaddress\.ip_address\(int\(ip\) \& 0xFFFFFFFF\)\)\):$
+# Numeric account and group fields in password database fixtures.
+^tests/test_host_vm_routines\.py$	^\s*self\.passwd\.write_text\("anj\-cloud\-backup:x:961:961::/:/usr/bin/nologin\\n"$
+^tests/test_host_vm_routines\.py$	^\s*"loginy:x:962:962::/:/bin/bash\\nuser\-like:x:1000:1000::/home/j:/bin/bash\\n"\)$
+^tests/test_host_vm_routines\.py$	^\s*\(self\.tmp / "passwd"\)\.write_text\("anj\-cloud\-backup:x:961:961::/:/usr/bin/nologin\\n"\)$
+# The public name of another published project by the same author, linked on purpose from the list of
+# projects in the README and in the website footer. Elsewhere the word names the development tooling and
+# stays refused.
+^README\.md$	^\s*\- \*\*\[Subfloor\]\(https://subfloor\.designs\-os\.com\)\*\* — a standing team of coding agents for your Git repository, with durable identity, memory, specs and handoffs, run through your coding harness\. \(\[source\]\(https://github\.com/jedbjorn/subfloor\)\)$
+^site/index\.html$	^\s*<footer class="footer wrap"><div><a class="brand" href="\./"><img src="assets/anj\-cloud\.svg" width="34" height="34" alt="">AnJ <span>Cloud</span></a><p>A place of your own, built in the open\.</p></div><nav aria\-label="Project links"><a href="https://github\.com/jedbjorn/anj\-cloud">Source code</a><a href="https://github\.com/jedbjorn/anj\-cloud/blob/main/docs/self\-hosting/README\.md">Documentation</a><a href="https://github\.com/jedbjorn/anj\-cloud/blob/main/SECURITY\.md">Security</a><a href="https://github\.com/jedbjorn/anj\-cloud/blob/main/LICENSE">Apache 2\.0</a></nav><p class="footer\-note">No analytics, cookies, or external fonts on this site\. Hosted on GitHub Pages\.</p><p class="footer\-note footer\-more">Part of <a href="https://designs\-os\.com/">Designs/OS</a>\. More projects: <a href="https://fai\-browser\.designs\-os\.com/">FAI Browser</a> · <a href="https://subfloor\.designs\-os\.com">Subfloor</a> · <a href="https://rst\-c\.designs\-os\.com/">RST</a> · <a href="https://gantt\-it\.designs\-os\.com/">Gantt\-It</a> · <a href="https://splash\-it\.designs\-os\.com/">Splash\-It</a> · <a href="https://md\-converter\.designs\-os\.com">md\-converter</a> · <a href="https://github\.com/jedbjorn/storybench">Storybench</a> · <a href="https://pick\-it\.designs\-os\.com/">Pick\-It</a></p></footer>$

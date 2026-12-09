@@ -1,0 +1,23 @@
+# anj-prod answers (spec #21): for `--adopt-data` after `halo-vm.sh --recreate-os`, or a scripted
+# install. The first production install is interactive (the operator types the token at a hidden prompt).
+# Production writes ddns = "on" explicitly (spec #23: DDNS is opt-in).
+host = "gateway.example.com"
+ddns = "on"
+zone_id = "00000000000000000000000000000000"
+# Only needed when the data disk (or, with --restore-from, the snapshot) holds no
+# secrets/cloudflare-dns-token yet; with --adopt-data it is looked for after the disk is mounted:
+# token_file = "/root/cloudflare-dns-token"
+accounts = ["sam", "alex"]
+# Permit a fresh scripted install to format its one blank data disk. Interactive setup still asks separately.
+data_disk_init = true
+household_lan = "192.168.0.0/24"
+bind_address = "10.77.10.10"
+admin_ssh_source = "10.77.10.1"
+timezone = "UTC"
+# Client release fetch (spec #63): the public repository the server fetches client releases from, and
+# the public values a fetched release must match (the deployment profile's [repo] github and [release]).
+# Nothing here is secret. Left out, the server fetches nothing and releases are published by hand.
+# release_repository = "owner/anj-cloud"
+# release_public_key = "ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# release_key_id = "0000000000000000"
+# release_android_signer_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

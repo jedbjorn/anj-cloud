@@ -1,0 +1,18 @@
+# Spec #63: fetch the latest public client release, check it and publish it to the gateway
+# (deploy/release_fetch.py). Runs in the VM as the operator account, outside the gateway
+# container: the gateway keeps its internal network only. Without a repository and a release key
+# in the settings (@STATE_ROOT@/release-fetch.json) a run does nothing and contacts no one.
+[Unit]
+Description=anj-cloud client release fetch (spec #63)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@SOURCE@
+# The operator CLI of the live release, started as every operator command is: from its source directory.
+ExecStart=/usr/bin/python3 -m deploy.access_operator --project @PROJECT@ --state-root @STATE_ROOT@ release-fetch
+# Four packages of at most 1 GiB, each bounded to 30 minutes, then the publish into the gateway.
+TimeoutStartSec=3h
+Environment=PYTHONDONTWRITEBYTECODE=1

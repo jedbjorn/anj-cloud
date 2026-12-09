@@ -1,0 +1,61 @@
+# Where this workflow runs: the website is packaged and served from the public repository only.
+#   validate   Both repositories. It is the static check of site/: it reads no profile and publishes nothing.
+#              Development repository: on pull requests and pushes to main that touch the paths below.
+#              Public repository: on a published commit (a push to main) that touches them, or when started
+#              by hand.
+#   package    Public repository only, on main, never on a pull request (the `if` of the job).
+#   deploy     Public repository only: it needs package, so it is skipped wherever package is skipped.
+# In the development repository package and deploy do nothing. The workflow reads no deployment profile and
+# no secret, so it holds no household value and its logs have none to print.
+name: Public website
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'tool/check_site.py', '.github/workflows/pages.yml']
+  pull_request:
+    paths: ['site/**', 'tool/check_site.py', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check static assets and links
+        run: python3 tool/check_site.py
+
+  package:
+    if: github.repository == 'jedbjorn/anj-cloud' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package only the public website
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

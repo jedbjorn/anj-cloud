@@ -1,0 +1,15 @@
+# Once an hour, and a few minutes after the server starts (spec #63). A run that finds one still
+# working ends without doing anything; a failed target is tried again at the next run.
+[Unit]
+Description=anj-cloud hourly client release fetch (spec #63)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+AccuracySec=1min
+RandomizedDelaySec=5min
+Persistent=false
+Unit=anj-cloud-release-fetch.service
+
+[Install]
+WantedBy=timers.target
