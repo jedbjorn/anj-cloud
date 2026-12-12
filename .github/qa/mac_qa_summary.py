@@ -6,7 +6,8 @@ import sys
 
 SAMPLE_TIMES = ("firstScreen", "rootReply", "connected", "settled", "upToDate")
 OPEN_TIMES = ("listingStarted", "selectionStarted", "selectionUsable", "editorAccepted", "listingCompleted", "auditSettled")
-OPEN_PHASES = ("audit-started", "open-window", "open-search", "open-file-visible",
+OPEN_PHASES = ("open-marker-ok", "open-launch-requested", "open-launch-returned", "open-pid-found",
+               "open-app-active", "audit-started", "open-window", "open-search", "open-file-visible",
                "open-double-click", "open-handed-off")
 
 
@@ -24,6 +25,7 @@ def main():
     audit = timings(result.get("open_elapsed_micros", {}), OPEN_TIMES)
     phases = result.get("open_ui_phases", {})
     folder_counts = timings(result, ("audit_folders_expected", "audit_folders_read"))
+    test_status = result.get("open_test_status")
     audit_ordered = (len(audit) == len(OPEN_TIMES) and
                      all(audit[a] <= audit[b] for a, b in zip(OPEN_TIMES, OPEN_TIMES[1:])) and
                      audit["listingStarted"] < audit["selectionStarted"] and
@@ -53,6 +55,10 @@ def main():
         "open_during_audit_us_from_dart_entry": audit,
         "open_observations": {
             "ui": {phase: phases.get(phase) is True for phase in OPEN_PHASES},
+            "activation_requested": phases.get("open-activate-requested") is True,
+            "test_status": test_status if test_status in ("passed", "test-failed", "timed-out") else "not-started",
+            "test_source_lines": [line for line in result.get("open_test_source_lines", [])
+                                  if type(line) is int and 0 < line < 1000],
             "audit_folders": folder_counts,
             "audit_replied_after_editor": result.get("audit_replied_after_editor") is True,
             "selected_file_read": result.get("selected_file_read") is True,

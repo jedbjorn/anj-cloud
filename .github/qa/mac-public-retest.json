@@ -4,5 +4,6 @@
   "run_id": 49040648846,
   "run_attempt": 1,
   "artifact_id": 16644828616,
-  "archive_sha256": "957cc4499c3941f3478569fb1ac6fa955b18144590671fbb029e7a1c2c0f6c44"
+  "archive_sha256": "957cc4499c3941f3478569fb1ac6fa955b18144590671fbb029e7a1c2c0f6c44",
+  "retest_revision": 2
 }

@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 from pathlib import Path
+import re
 import signal
 import sqlite3
 import statistics
@@ -325,15 +326,25 @@ def run(cloud):
                    '-scheme', 'MacReconnectQA', '-destination', 'platform=macOS',
                    '-derivedDataPath', str(TASK / 'derived'), '-parallel-testing-enabled', 'NO',
                    '-only-testing:OpenTests/OpenTests/' + name]
-        with subprocess.Popen(command, start_new_session=True) as test:
+        log = TASK / f'{name}.log'
+        with log.open('wb') as stdout, subprocess.Popen(
+                command, stdout=stdout, stderr=subprocess.STDOUT, start_new_session=True) as test:
+            phase = 'test-failed'
             try:
                 status = test.wait(timeout)
+                if status:
+                    raise subprocess.CalledProcessError(status, command)
+                phase = 'passed'
             except subprocess.TimeoutExpired:
+                phase = 'timed-out'
                 os.killpg(test.pid, signal.SIGKILL)
                 test.wait(5)
                 raise
-            if status:
-                raise subprocess.CalledProcessError(status, command)
+            finally:
+                if name == 'testOpenCloudOnlyFileDuringAudit':
+                    lines = re.findall(r'OpenTests\.swift:(\d+)(?::\d+)?: error', log.read_text(errors='replace'))
+                    result['open_test_status'] = phase
+                    result['open_test_source_lines'] = sorted({int(line) for line in lines})
 
     try:
         result['root_setup'] = launch('root-setup', False)
@@ -395,6 +406,8 @@ def run(cloud):
         try:
             result['owned_native_helpers_exited'] = settle_native_helpers()
             result['open_ui_phases'] = {name: (TASK / name).is_file() for name in (
+                'open-marker-ok', 'open-launch-requested', 'open-launch-returned',
+                'open-pid-found', 'open-activate-requested', 'open-app-active',
                 'audit-started', 'open-window', 'open-search', 'open-file-visible',
                 'open-double-click', 'open-handed-off')}
             open_timings = TASK / 'ui-open.json'
