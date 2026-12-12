@@ -1,4 +1,4 @@
-# Publishing source
+# Publishing source and releases
 
 Run these commands from the development repository. Both Check and Publish source need the maintainer's real
 deployment profile and refuse to run with the placeholder one, because the household's values are read from
@@ -63,3 +63,32 @@ refuses the placeholder profile, but its check is not strict: a test profile who
 names the addresses to refuse in `ANJ_GATE_TEST_ADDRESSES="<address>[,<address>...]"`, and the check prints
 a NOTE line saying so. Only a rehearsal passes `GITLEAKS` on to the check. Check passes the address
 override on as well and relays its NOTE line.
+
+## Publish a release
+
+Run the release publisher from a clean checkout on development main after the final public tag is on
+main and `deploy/release.py assemble` has prepared the four packages and Windows setup.
+
+```sh
+python3 tool/publish.py release /absolute/path/to/assembled-release
+```
+
+Give the directory as written by `assemble`, with its four manifests, four packages, Windows setup and
+checksums. Use the real profile with the publisher key and Android signer, and sign in to `gh` on
+github.com with permission to manage releases on the public twin. Install `gitleaks`, `dig`, `openssl`
+and the build host's `readelf` from binutils.
+The command verifies the final tag on public main, the manifest signatures and version, and every asset
+checksum. It takes the optional `release-notes/<version>.md` from that exact tagged tree. The release title
+and heading come from the version.
+
+The privacy check covers asset and member names, manifest and checksum text, the release notes, and
+the contents of the Linux tar, macOS and Windows ZIPs, and Android APK. It checks text for secrets and
+address shapes and checks binary contents for household values and recognizable secret strings. Public
+publisher identifiers can appear in the artifacts. The Windows setup is checked by name and checksum.
+The setup and Windows ZIP must also match both the size and SHA-256 of the corresponding assets from
+the successful Windows workflow for that exact public tag.
+
+After the checks pass, the command uploads to a draft and verifies the names, sizes and SHA-256 digests
+reported by GitHub before publishing. Failed uploads or publication roll back the draft. If GitHub cannot
+confirm cleanup after a failure, resolve that draft before retrying. The success receipt says
+`Published release v<version> with 15 assets.`

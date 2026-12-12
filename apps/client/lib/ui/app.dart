@@ -98,6 +98,7 @@ class CloudApp extends StatelessWidget {
   const CloudApp({
     super.key,
     required this.controller,
+    this.setupPairingReady,
     this.lifecycle,
     this.notices,
     this.autostart,
@@ -112,6 +113,7 @@ class CloudApp extends StatelessWidget {
     this.addFiles,
   });
   final ClientController controller;
+  final Future<bool>? setupPairingReady;
   final DesktopLifecycle? lifecycle;
   final LifecycleNotices? notices;
   final AutostartControl? autostart;
@@ -156,6 +158,7 @@ class CloudApp extends StatelessWidget {
     home: _withShares(
       ClientHome(
         controller: controller,
+        setupPairingReady: setupPairingReady,
         lifecycle: lifecycle,
         notices: notices,
         autostart: autostart,
@@ -184,6 +187,7 @@ class ClientHome extends StatefulWidget {
   const ClientHome({
     super.key,
     required this.controller,
+    this.setupPairingReady,
     this.lifecycle,
     this.notices,
     this.autostart,
@@ -198,6 +202,7 @@ class ClientHome extends StatefulWidget {
     this.addFiles,
   });
   final ClientController controller;
+  final Future<bool>? setupPairingReady;
   final DesktopLifecycle? lifecycle;
   final LifecycleNotices? notices;
   final AutostartControl? autostart;
@@ -584,6 +589,14 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    final ready = widget.setupPairingReady;
+    if (ready != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (await ready && mounted && controller.pairingState == 'unpaired') {
+          await pairing(context);
+        }
+      });
+    }
     lifecycle?.confirmQuitWithoutTray = _confirmQuitWithoutTray;
     lifecycle?.addListener(_announceAutostart);
     unawaited(_loadAutostart());

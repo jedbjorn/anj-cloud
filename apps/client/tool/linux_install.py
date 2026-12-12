@@ -7,7 +7,6 @@ merely because it is alongside the archive.
 """
 import argparse
 from contextlib import ExitStack, contextmanager
-import fcntl
 import hashlib
 import json
 import os
@@ -132,6 +131,8 @@ def read_json(path):
 
 @contextmanager
 def exclusive(path, *, profile=False):
+    import fcntl
+
     safe_path(path)
     directory = path.parent.stat() if profile else None
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -1408,6 +1409,8 @@ def apply_update(installation, archive, manifest_path, result_path=None, *, chec
 
 def _apply_lock(installation):
     """An exclusive, non-blocking lock for one apply-update at a time; None when held."""
+    import fcntl
+
     path = Path(installation.layout["state"]) / ".apply-update.lock"
     private_dir(path.parent, create=False)
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

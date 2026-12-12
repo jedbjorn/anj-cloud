@@ -38,6 +38,7 @@ Future<void> desktopMain(List<String> arguments) async {
   String? managerCommand;
   String? defaultRoot;
   var background = false;
+  var afterSetup = false;
   var inheritedLock = -1;
   var inheritedSeen = false;
   String? moveRoot;
@@ -49,6 +50,8 @@ Future<void> desktopMain(List<String> arguments) async {
     } else if (arguments[i] == '--background') {
       // Login start: hidden in the tray when one appears (runner too).
       background = true;
+    } else if (Platform.isWindows && arguments[i] == '--after-setup') {
+      afterSetup = true;
     } else if (arguments[i] == '--manager-command' &&
         i + 1 < arguments.length) {
       if (managerCommand != null) {
@@ -274,9 +277,11 @@ Future<void> desktopMain(List<String> arguments) async {
   lifecycle.addListener(captureVisibleFrame);
   controller.addListener(captureVisibleFrame);
   captureVisibleFrame();
+  final setupPairing = afterSetup && !background ? Completer<bool>() : null;
   runApp(
     CloudApp(
       controller: controller,
+      setupPairingReady: setupPairing?.future,
       lifecycle: lifecycle,
       notices: notices,
       autostart: managerCommand == null
@@ -293,7 +298,9 @@ Future<void> desktopMain(List<String> arguments) async {
   unawaited(lifecycle.start());
   try {
     await controller.initialize();
+    setupPairing?.complete(true);
   } catch (_) {
+    setupPairing?.complete(false);
     controller.reportMessage(
       'Client setup could not start. Check private state permissions and the Linux filesystem adapter.',
     );

@@ -50,21 +50,20 @@ when GitHub cannot be used.
         --signer-sha256 (local stacks only) pins another certificate, for test keys.
 
     release.py assemble --version VERSION --public-repo CLONE --out DIR
-                        --linux FILE --windows FILE --macos FILE --android FILE --windows-setup FILE
+                        --linux FILE --macos FILE --android FILE
                         [--min-client-version-code N] [--key-dir DIR] [--android-signing FILE]
                         [--stand-in-repo DIR]
         Prepares one public release from the four packages built for the tag v<VERSION> in the
         public repository (spec #63). It writes the release directory DIR (absolute, absent) and
-        sends nothing to GitHub: it never creates a tag, a release or an upload, and reads GitHub
-        only for the tag and main (git) and the release numbers (`gh api`). Both are read from one
-        repository, the deployment profile's [repo] github. CLONE is any full clone: it only holds
+        sends nothing to GitHub. It reads the tag and main (git), release numbers and the
+        Windows build artifacts (gh) from the deployment profile's [repo] github. CLONE is any full clone: it only holds
         the objects, and its own `origin`, branches and tags are neither asked nor trusted.
         --stand-in-repo (tests and review stacks) names a local git repository to read instead of
         GitHub, for the tag, main and the release numbers alike; any other address is refused,
         because the tag and the numbers would then come from two repositories.
           1. the tag v<VERSION> exists in the public repository and names a commit on its main;
-          2. all four targets are given and name that commit, VERSION and the commit's release
-             number: a release is all four platforms or nothing;
+          2. the three supplied packages and the Windows package downloaded from the successful
+             tag run name that commit, VERSION and release number. The setup carries that zip;
           3. the Android package (built unsigned in public) is signed with the keystore of
              --android-signing (default ~/.local/share/anj-cloud/signing/android/key.properties)
              and its certificate equals the deployment profile's;
@@ -100,10 +99,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.parse import urlencode
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
-from deploy import deployment_profile, client_version, release_fetch  # noqa: E402
+from deploy import deployment_profile, client_version  # noqa: E402
 from services.access.release_manifest import (SIGNED, TARGETS, ManifestError, manifest_from, public_manifest_from,  # noqa: E402
                                               public_name, served_manifest, signed_message)
 
@@ -756,6 +756,8 @@ def publish(target, artifact, destination, *, key_dir=KEY_DIR, source_ref=SOURCE
 
 ANDROID_SIGNING = Path.home() / ".local/share/anj-cloud/signing/android/key.properties"
 WINDOWS_SETUP = "AnJ-Cloud-Setup.exe"          # spec #64: the name never changes
+WINDOWS_WORKFLOW = "windows-release.yml"
+WINDOWS_RUN_ARTIFACT = "windows-release"
 SERVER_LEVEL_PATH = "services/access/server_level.py"
 SERVER_LEVEL_LINE = re.compile(r"^SERVER_LEVEL = ([0-9]{1,7})$", re.M)
 CHECKSUMS = "SHA256SUMS"
@@ -883,6 +885,75 @@ def file_sha256(path):
     return size, checksum.hexdigest()
 
 
+def public_asset_names(version, code, commit, macos_name):
+    if not re.fullmatch(rf"anj-cloud-macos-arm64-[0-9A-Za-z._]+\+{code}-{commit[:12]}\.zip", macos_name):
+        raise Refused("The macOS package must be named anj-cloud-macos-arm64-<bundle version>+<release number>-<commit12>.zip")
+    return {"linux-x86_64": f"anj-cloud-linux-x86_64-{commit[:12]}.tar.gz",
+            "windows-x64": f"anj-cloud-{commit[:12]}-windows-x86_64.zip",
+            "macos-arm64": macos_name, ANDROID_TARGET: f"anj-cloud-{version}.apk"}
+
+
+def download_windows_release(repository, tag, commit, directory, runner):
+    """Read the exact Windows tag run and download its immutable artifact to a private directory."""
+    query = urlencode({"branch": tag, "event": "push", "head_sha": commit, "per_page": 100})
+    endpoint = f"repos/{repository}/actions/workflows/{WINDOWS_WORKFLOW}/runs?{query}"
+    try:
+        response = run(["gh", "api", "--hostname", "github.com", endpoint], runner, timeout=30)
+        if response.returncode:
+            raise ValueError()
+        records = json.loads(response.stdout)["workflow_runs"]
+        candidates = [record for record in records
+                      if record["head_sha"] == commit and record["head_branch"] == tag
+                      and record["event"] == "push"
+                      and record["head_repository"]["full_name"].lower() == repository.lower()]
+        latest = max(candidates, key=lambda record: record["id"])
+        run_id = latest["id"]
+        if type(run_id) is not int or run_id < 1:
+            raise ValueError()
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        raise Refused("Could not verify the Windows release workflow run for the tag") from None
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        raise Refused("The latest Windows release workflow run for the tag has not succeeded")
+
+    try:
+        response = run(["gh", "run", "download", str(run_id), "--repo", f"github.com/{repository}", "--name", WINDOWS_RUN_ARTIFACT,
+                        "--dir", str(directory)], runner, timeout=300)
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("Could not download the Windows release run artifact") from None
+    if response.returncode:
+        raise Refused("Could not download the Windows release run artifact")
+
+    package = directory / f"anj-cloud-{commit[:12]}-windows-x86_64.zip"
+    setup = directory / WINDOWS_SETUP
+    expected = {package, setup, *(file.with_suffix(file.suffix + ".sha256") for file in (package, setup))}
+    if set(directory.iterdir()) != expected or any(file.is_symlink() or not file.is_file() for file in expected):
+        raise Refused("The Windows release run must contain the zip, the setup and their two checksum files")
+    for file in (package, setup):
+        checksum = file.with_suffix(file.suffix + ".sha256")
+        if checksum.stat().st_size > 256:
+            raise Refused(f"The Windows release artifact checksum is invalid for {file.name}")
+        record = checksum.read_text(encoding="ascii").strip()
+        match = re.fullmatch(r"([0-9a-fA-F]{64})[ \t]+(\S+)", record)
+        if not match or match[2] != file.name or match[1].lower() != file_sha256(file)[1]:
+            raise Refused(f"The Windows release artifact checksum is invalid for {file.name}")
+    return package, setup
+
+
+def verify_setup_payload(setup, archive_facts, directory, runner):
+    try:
+        done = run(["innoextract", "--extract", "--silent", "--collisions=error", "--include", "release.zip",
+                    "--output-dir", str(directory), str(setup)], runner, timeout=120)
+    except FileNotFoundError:
+        raise Refused("Install innoextract with support for Inno Setup 6.4.0 to verify the Windows setup") from None
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("Could not extract the zip from the Windows setup") from None
+    payloads = list(directory.rglob("release.zip"))
+    if done.returncode or len(payloads) != 1 or payloads[0].is_symlink() or not payloads[0].is_file():
+        raise Refused("Could not extract one release zip from the Windows setup (Inno Setup 6.4.0)")
+    if file_sha256(payloads[0]) != archive_facts:
+        raise Refused("The Windows setup carries a different zip from the Windows release package")
+
+
 def assemble(version, packages, out, *, public_repo, windows_setup=None, key_dir=KEY_DIR, signing=ANDROID_SIGNING,
              min_client_version_code=None, profile=None, runner=subprocess.run, tools=None, stand_in=None):
     """The release directory of one public release (spec #63, Release Tool). `packages` maps each
@@ -900,11 +971,13 @@ def assemble(version, packages, out, *, public_repo, windows_setup=None, key_dir
         raise Refused("assemble needs the deployment profile: [repo] github and [release] key_id")
     remote = public_remote(repository, stand_in)
     pin = android_pin(profile=profile)
-    missing = [target for target in sorted(TARGETS) if not packages.get(target)]
+    required = TARGETS if stand_in is not None else set(TARGETS) - {"windows-x64"}
+    missing = [target for target in sorted(required) if not packages.get(target)]
     if missing:
         raise Refused("A release is all four platforms or nothing; missing: " + ", ".join(missing))
-    if windows_setup is None or Path(windows_setup).is_symlink() or not Path(windows_setup).is_file():
-        raise Refused(f"A release carries the Windows setup; give --windows-setup <{WINDOWS_SETUP}>")
+    if stand_in is not None and (windows_setup is None or Path(windows_setup).is_symlink()
+                                 or not Path(windows_setup).is_file()):
+        raise Refused(f"A stand-in release carries the Windows setup; give --windows-setup <{WINDOWS_SETUP}>")
     check_checkout(runner)
     # 1. The tag, in the public repository (never the clone's own origin).
     commit = public_tag(public_repo, version, remote, runner)
@@ -913,101 +986,112 @@ def assemble(version, packages, out, *, public_repo, windows_setup=None, key_dir
     except ValueError as error:
         raise Refused(str(error)) from error
     level = server_level(public_repo, commit, runner)
-    # 2. The set: all four name the tagged commit, the version and the commit's release number.
-    facts, names = {}, {}
-    for target in sorted(TARGETS):
-        if target == ANDROID_TARGET:
-            found = android_facts(packages[target], runner, tools, signed=False)
-            check_android_identity(found)
-            facts[target] = {"source_head": found["source_head"], "version": found["version"],
-                             "version_code": found["version_code"]}
-        else:
-            receipt, built_in, size, sha256 = ARTIFACT_FACTS[target](packages[target])
-            facts[target] = {"source_head": receipt["source_head"], "version": receipt["version"],
-                             "version_code": receipt["version_code"], "key": built_in, "size": size, "sha256": sha256}
-        for name, wanted in (("source_head", commit), ("version", version), ("version_code", code)):
-            if facts[target][name] != wanted:
-                shown = facts[target][name][:12] if name == "source_head" else facts[target][name]
-                raise Refused(f"The {target} package names {name} {shown}, not the tagged release's "
-                              f"{wanted[:12] if name == 'source_head' else wanted}; all four must be built from tag v{version}")
-    names["linux-x86_64"] = f"anj-cloud-linux-x86_64-{commit[:12]}.tar.gz"
-    names["windows-x64"] = f"anj-cloud-{commit[:12]}-windows-x86_64.zip"
-    names["macos-arm64"] = Path(packages["macos-arm64"]).name
-    names[ANDROID_TARGET] = f"anj-cloud-{version}.apk"
-    if not re.fullmatch(rf"anj-cloud-macos-arm64-[0-9A-Za-z._]+\+{code}-{commit[:12]}\.zip", names["macos-arm64"]):
-        raise Refused("The macOS package must be named anj-cloud-macos-arm64-<bundle version>+<release number>-<commit12>.zip")
-    # 4. Each desktop package trusts the key that signs it, and that key is the profile's.
-    key_path = private_key_path(key_dir)
-    public = public_from_private(key_path, runner)
-    if key_id(public) != expected_key:
-        raise Refused(f"The release key is {key_id(public)}, not the deployment profile's [release] key_id ({expected_key})")
-    for target in sorted(SIGNED):
-        built_in = facts[target]["key"]
-        if built_in != public:
-            raise Refused(f"The {target} package's built-in release key is not the release key "
-                          + ("(it has none)" if built_in is None else f"(it trusts {key_id(built_in)})")
-                          + "; a release must trust the key that signs it")
-    if min_client_version_code is not None and not 1 <= min_client_version_code <= code:
-        raise Refused("--min-client-version-code must be a whole number from 1 to the release number")
-    # 5. The number, against every release of the same repository the tag was read from.
-    if stand_in is None:
-        try:
-            client_version.check_github_version(repository, code, runner)
-        except ValueError as error:
-            raise Refused(str(error).replace("nothing was published", "nothing was written")) from error
-    else:
-        check_stand_in_version(public_repo, remote, version, code, runner)
-    staging = out.with_name(f".{out.name}.{secrets.token_hex(4)}.assembling")
-    staging.mkdir(mode=0o755)
-    try:
-        # 3. The Android package: signed here, by the certificate the profile names.
-        sign_android(packages[ANDROID_TARGET], staging / names[ANDROID_TARGET], signing, runner, tools)
-        (staging / (names[ANDROID_TARGET] + ".idsig")).unlink(missing_ok=True)
-        signed = android_facts(staging / names[ANDROID_TARGET], runner, tools)
-        check_android(signed, pin)
-        if any(signed[name] != facts[ANDROID_TARGET][name] for name in ("source_head", "version", "version_code")):
-            raise Refused("The signed Android package no longer carries the commit and version it was built with")
-        facts[ANDROID_TARGET].update(size=signed["size"], sha256=signed["sha256"])
-        for target in sorted(SIGNED):
-            shutil.copyfile(packages[target], staging / names[target])
-            if file_sha256(staging / names[target]) != (facts[target]["size"], facts[target]["sha256"]):
-                raise Refused(f"The {target} package changed while it was copied")
-        shutil.copyfile(windows_setup, staging / WINDOWS_SETUP)
-        # 6. The four manifests, signed by the release key over the same lines.
-        manifests = {}
+    with tempfile.TemporaryDirectory(prefix="anj-windows-release-") as directory:
+        scratch = Path(directory)
+        if stand_in is None:
+            incoming = scratch / "artifact"
+            incoming.mkdir()
+            zip_path, setup_path = download_windows_release(repository, "v" + version, commit, incoming, runner)
+            for supplied, official in ((packages.get("windows-x64"), zip_path), (windows_setup, setup_path)):
+                if supplied is not None and file_sha256(supplied) != file_sha256(official):
+                    raise Refused(f"The supplied {official.name} differs from the Windows tag run artifact")
+            packages = {**packages, "windows-x64": zip_path}
+            windows_setup = setup_path
+        # 2. The set: all four name the tagged commit, the version and the commit's release number.
+        facts = {}
         for target in sorted(TARGETS):
-            manifest = {"target": target, "version": version, "version_code": code, "size": facts[target]["size"],
-                        "sha256": facts[target]["sha256"], "key_id": key_id(public)}
-            manifest["signature"] = base64.b64encode(sign(key_path, signed_message(manifest), runner)).decode()
             if target == ANDROID_TARGET:
-                manifest["signer_sha256"] = pin
-            elif min_client_version_code is not None:
-                manifest["min_client_version_code"] = min_client_version_code
-            manifest.update(asset=names[target], requires_server=level)
+                found = android_facts(packages[target], runner, tools, signed=False)
+                check_android_identity(found)
+                facts[target] = {"source_head": found["source_head"], "version": found["version"],
+                                 "version_code": found["version_code"]}
+            else:
+                receipt, built_in, size, sha256 = ARTIFACT_FACTS[target](packages[target])
+                facts[target] = {"source_head": receipt["source_head"], "version": receipt["version"],
+                                 "version_code": receipt["version_code"], "key": built_in, "size": size, "sha256": sha256}
+            for name, wanted in (("source_head", commit), ("version", version), ("version_code", code)):
+                if facts[target][name] != wanted:
+                    shown = facts[target][name][:12] if name == "source_head" else facts[target][name]
+                    raise Refused(f"The {target} package names {name} {shown}, not the tagged release's "
+                                  f"{wanted[:12] if name == 'source_head' else wanted}; all four must be built from tag v{version}")
+        names = public_asset_names(version, code, commit, Path(packages["macos-arm64"]).name)
+        windows_facts = facts["windows-x64"]
+        setup_digest = file_sha256(windows_setup)
+        verify_setup_payload(windows_setup, (windows_facts["size"], windows_facts["sha256"]), scratch / "payload", runner)
+        # 4. Each desktop package trusts the key that signs it, and that key is the profile's.
+        key_path = private_key_path(key_dir)
+        public = public_from_private(key_path, runner)
+        if key_id(public) != expected_key:
+            raise Refused(f"The release key is {key_id(public)}, not the deployment profile's [release] key_id ({expected_key})")
+        for target in sorted(SIGNED):
+            built_in = facts[target]["key"]
+            if built_in != public:
+                raise Refused(f"The {target} package's built-in release key is not the release key "
+                              + ("(it has none)" if built_in is None else f"(it trusts {key_id(built_in)})")
+                              + "; a release must trust the key that signs it")
+        if min_client_version_code is not None and not 1 <= min_client_version_code <= code:
+            raise Refused("--min-client-version-code must be a whole number from 1 to the release number")
+        # 5. The number, against every release of the same repository the tag was read from.
+        if stand_in is None:
             try:
-                manifests[target] = public_manifest_from(manifest, target)
-            except ManifestError as error:
-                raise Refused(f"{target}: {error}") from None
-            (staging / public_name(target)).write_text(json.dumps(manifests[target], indent=2) + "\n")
-        # 7. Checksums: one beside each package and the setup, and one list of everything.
-        sums = {}
-        for entry in sorted(staging.iterdir()):
-            sums[entry.name] = file_sha256(entry)[1]
-        for name in (*names.values(), WINDOWS_SETUP):
-            (staging / (name + ".sha256")).write_text(f"{sums[name]}  {name}\n")
-        (staging / CHECKSUMS).write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())))
-        for entry in staging.iterdir():
-            entry.chmod(0o644)
-        os.rename(staging, out)
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    return {"state": "assembled: nothing was sent to GitHub",
-            "read_from": "the deployment profile's [repo] github" if stand_in is None else "a local stand-in repository",
-            "directory": str(out), "tag": "v" + version,
-            "commit": commit, "version": version, "version_code": code, "requires_server": level,
-            "key_id": key_id(public), "android_signer_sha256": pin,
-            "assets": sorted(entry.name for entry in out.iterdir()), "manifests": manifests}
+                client_version.check_github_version(repository, code, runner)
+            except ValueError as error:
+                raise Refused(str(error).replace("nothing was published", "nothing was written")) from error
+        else:
+            check_stand_in_version(public_repo, remote, version, code, runner)
+        staging = out.with_name(f".{out.name}.{secrets.token_hex(4)}.assembling")
+        staging.mkdir(mode=0o755)
+        try:
+            # 3. The Android package: signed here, by the certificate the profile names.
+            sign_android(packages[ANDROID_TARGET], staging / names[ANDROID_TARGET], signing, runner, tools)
+            (staging / (names[ANDROID_TARGET] + ".idsig")).unlink(missing_ok=True)
+            signed = android_facts(staging / names[ANDROID_TARGET], runner, tools)
+            check_android(signed, pin)
+            if any(signed[name] != facts[ANDROID_TARGET][name] for name in ("source_head", "version", "version_code")):
+                raise Refused("The signed Android package no longer carries the commit and version it was built with")
+            facts[ANDROID_TARGET].update(size=signed["size"], sha256=signed["sha256"])
+            for target in sorted(SIGNED):
+                shutil.copyfile(packages[target], staging / names[target])
+                if file_sha256(staging / names[target]) != (facts[target]["size"], facts[target]["sha256"]):
+                    raise Refused(f"The {target} package changed while it was copied")
+            shutil.copyfile(windows_setup, staging / WINDOWS_SETUP)
+            if file_sha256(staging / WINDOWS_SETUP) != setup_digest:
+                raise Refused("The Windows setup changed while it was copied")
+            # 6. The four manifests, signed by the release key over the same lines.
+            manifests = {}
+            for target in sorted(TARGETS):
+                manifest = {"target": target, "version": version, "version_code": code, "size": facts[target]["size"],
+                            "sha256": facts[target]["sha256"], "key_id": key_id(public)}
+                manifest["signature"] = base64.b64encode(sign(key_path, signed_message(manifest), runner)).decode()
+                if target == ANDROID_TARGET:
+                    manifest["signer_sha256"] = pin
+                elif min_client_version_code is not None:
+                    manifest["min_client_version_code"] = min_client_version_code
+                manifest.update(asset=names[target], requires_server=level)
+                try:
+                    manifests[target] = public_manifest_from(manifest, target)
+                except ManifestError as error:
+                    raise Refused(f"{target}: {error}") from None
+                (staging / public_name(target)).write_text(json.dumps(manifests[target], indent=2) + "\n")
+            # 7. Checksums: one beside each package and the setup, and one list of everything.
+            sums = {}
+            for entry in sorted(staging.iterdir()):
+                sums[entry.name] = file_sha256(entry)[1]
+            for name in (*names.values(), WINDOWS_SETUP):
+                (staging / (name + ".sha256")).write_text(f"{sums[name]}  {name}\n")
+            (staging / CHECKSUMS).write_text("".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())))
+            for entry in staging.iterdir():
+                entry.chmod(0o644)
+            os.rename(staging, out)
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+        return {"state": "assembled: nothing was sent to GitHub",
+                "read_from": "the deployment profile's [repo] github" if stand_in is None else "a local stand-in repository",
+                "directory": str(out), "tag": "v" + version,
+                "commit": commit, "version": version, "version_code": code, "requires_server": level,
+                "key_id": key_id(public), "android_signer_sha256": pin,
+                "assets": sorted(entry.name for entry in out.iterdir()), "manifests": manifests}
 
 
 def directory_manifests(directory):
@@ -1028,6 +1112,8 @@ def directory_manifests(directory):
 def confirm(directory, destination, *, profile=None, source=None):
     """After publication (spec #63): the four public manifests equal the directory's, the server
     fetches, and the gateway serves the directory's manifests less their server-only fields."""
+    from deploy import release_fetch
+
     manifests = directory_manifests(directory)
     if source is None:
         profile = profile or deployment_profile.load()
@@ -1090,10 +1176,10 @@ def main(argv=None):
                            "main and the release numbers alike")
     made.add_argument("--out", type=Path, required=True, help="The release directory to write (absolute, absent)")
     made.add_argument("--linux", type=Path, help="anj-cloud-linux-x86_64-<commit12>.tar.gz")
-    made.add_argument("--windows", type=Path, help="anj-cloud-<commit12>-windows-x86_64.zip")
+    made.add_argument("--windows", type=Path, help="Optional zip to compare to the tag run (required for --stand-in-repo)")
     made.add_argument("--macos", type=Path, help="anj-cloud-macos-arm64-<bundle version>-<commit12>.zip")
     made.add_argument("--android", type=Path, help="The Android package, built unsigned")
-    made.add_argument("--windows-setup", type=Path, help=WINDOWS_SETUP)
+    made.add_argument("--windows-setup", type=Path, help="Optional setup to compare to the tag run (required for --stand-in-repo)")
     made.add_argument("--min-client-version-code", type=int)
     made.add_argument("--key-dir", type=Path, default=KEY_DIR)
     made.add_argument("--android-signing", type=Path, default=ANDROID_SIGNING, help="Gradle's key.properties of the keystore")

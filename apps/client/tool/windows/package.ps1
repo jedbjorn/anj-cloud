@@ -14,6 +14,9 @@
 # apps/client/release-version.json and the commit's UTC date). Only a release stamped with them updates itself in the app and
 # can be published with deploy/release.py; without them the package installs
 # and updates by hand only.
+# Release CI uses -StageOnly, signs the three first-party files in the staged
+# directory, then uses -ArchiveOnly to write the receipt and zip.
+[CmdletBinding(DefaultParameterSetName = 'Package')]
 param(
   [Parameter(Mandatory)][string]$SourceHead,
   [int]$VersionCode = 0,
@@ -22,7 +25,9 @@ param(
   [string]$Out = 'C:\anj\work\w5-dist',
   [string]$Vs = 'C:\anj\toolchains\vs2022-buildtools',
   [string]$Flutter = 'C:\anj\toolchains\flutter-3.47.9',
-  [switch]$Stored
+  [switch]$Stored,
+  [Parameter(Mandatory, ParameterSetName = 'Stage')][switch]$StageOnly,
+  [Parameter(Mandatory, ParameterSetName = 'Archive')][switch]$ArchiveOnly
 )
 $ErrorActionPreference = 'Stop'
 if ($SourceHead -notmatch '^[0-9a-f]{40}$') { throw 'SourceHead must be a 40-hex commit id' }
@@ -33,28 +38,45 @@ if ($VersionCode -or $Version) {
 }
 $short = $SourceHead.Substring(0, 12)
 $top = "anj-cloud-windows-x86_64-$short"
-$bundle = Join-Path $Source 'build\windows\x64\runner\Release'
-if (-not (Test-Path (Join-Path $bundle 'anj_cloud.exe'))) { throw "no release build at $bundle" }
-New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
 $stage = Join-Path $Out $top
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-Copy-Item $bundle $stage -Recurse
 
-# The manager, from the same source and SDK.
-Push-Location $Source
-& "$Flutter\bin\dart.bat" compile exe tool\windows_manager\main.dart -o (Join-Path $stage 'anj-cloud-manager.exe')
-if ($LASTEXITCODE) { throw 'dart compile exe failed' }
-Pop-Location
-
-# The MSVC runtime, app-local (the redistributable shipped with the build tools).
 $crt = Get-ChildItem "$Vs\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
 if (-not $crt) { throw "no MSVC runtime redistributable under $Vs" }
-foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-  Copy-Item (Join-Path $crt.FullName $dll) $stage
+if (-not $ArchiveOnly) {
+  $bundle = Join-Path $Source 'build\windows\x64\runner\Release'
+  if (-not (Test-Path (Join-Path $bundle 'anj_cloud.exe'))) { throw "no release build at $bundle" }
+  New-Item -ItemType Directory -Force $Out | Out-Null
+  if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+  Copy-Item $bundle $stage -Recurse
+
+  # The manager, from the same source and SDK.
+  Push-Location $Source
+  try {
+    & "$Flutter\bin\dart.bat" compile exe tool\windows_manager\main.dart -o (Join-Path $stage 'anj-cloud-manager.exe')
+    if ($LASTEXITCODE) { throw 'dart compile exe failed' }
+  } finally {
+    Pop-Location
+  }
+
+  # The MSVC runtime, app-local (the redistributable shipped with the build tools).
+  foreach ($dll in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+    Copy-Item (Join-Path $crt.FullName $dll) $stage
+  }
+}
+foreach ($file in 'anj_cloud.exe', 'anj-cloud-manager.exe', 'anj_rootfs.dll') {
+  if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) {
+    throw "staged release is missing $file"
+  }
+}
+if ($StageOnly) {
+  "staged $stage"
+  return
 }
 
 $files = [ordered]@{}
-Get-ChildItem $stage -Recurse -File | Sort-Object FullName | ForEach-Object {
+$receiptPath = Join-Path $stage 'bundle-receipt.json'
+Get-ChildItem $stage -Recurse -File | Where-Object FullName -ne $receiptPath | Sort-Object FullName | ForEach-Object {
   $relative = $_.FullName.Substring($stage.Length + 1).Replace('\', '/')
   $files[$relative] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
 }
@@ -68,7 +90,7 @@ if ($VersionCode) {
   $receipt.version_code = $VersionCode
   $receipt.version = $Version
 }
-[IO.File]::WriteAllText((Join-Path $stage 'bundle-receipt.json'), ($receipt | ConvertTo-Json -Depth 4))
+[IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 4))
 
 $zip = Join-Path $Out "anj-cloud-$short-windows-x86_64$(if ($Stored) { '-stored' }).zip"
 if (Test-Path $zip) { Remove-Item $zip }
@@ -81,7 +103,7 @@ if ($Stored) {
 }
 if ($LASTEXITCODE) { throw 'zip failed' }
 $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-Set-Content "$zip.sha256" "$sha  $(Split-Path $zip -Leaf)"
+Set-Content -LiteralPath "$zip.sha256" -Encoding Ascii -Value "$sha  $(Split-Path $zip -Leaf)"
 "archive $zip"
 "sha256 $sha"
 "files $($files.Count)"

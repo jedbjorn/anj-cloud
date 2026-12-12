@@ -125,22 +125,12 @@ and enter your server address and code. Building your own zip remains an
 
 ### Windows (x86_64)
 
-Download the Windows x86_64 `.zip` and its `.sha256`. The installer is `anj-cloud-manager.exe` inside the zip,
-so check the zip itself against the SHA-256 on the release page first, in PowerShell:
+[Download AnJ-Cloud-Setup.exe](https://github.com/jedbjorn/anj-cloud/releases/latest/download/AnJ-Cloud-Setup.exe).
+Double-click it and choose **Install**. The official setup is signed by AnJ Arch-Tech LLC. It installs
+for your Windows user and opens AnJ Cloud. On first install, enter your server address and code on
+the pairing screen.
 
-```powershell
-(Get-FileHash '<archive>.zip' -Algorithm SHA256).Hash.ToLower()   # must equal the value on the release page
-mkdir unpacked; tar.exe -xf '<archive>.zip' -C unpacked
-$manager = (Get-Item unpacked\anj-cloud-windows-x86_64-*\anj-cloud-manager.exe).FullName
-& $manager install '<archive>.zip' --sha256 <hex>
-```
-
-Run it as your normal user, not as administrator. It installs under your user profile, adds a Start menu
-entry and starts the app at login. Open **AnJ Cloud**, choose **Pair device**, and enter your server address and
-code. The Windows client is early: it has been tested on one Windows 10 machine, and its programs are not
-code-signed, so Windows may warn about an unknown publisher. See [Windows](docs/clients.md#windows) for what
-was and was not tested. Building your own zip remains an
-[alternative](docs/clients.md#building-your-own-clients).
+The [Windows zip and manager commands](docs/clients.md#windows-zip-and-manager) are also available.
 
 ### Android (arm64)
 

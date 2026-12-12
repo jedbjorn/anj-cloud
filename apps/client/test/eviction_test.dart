@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -171,24 +172,40 @@ void main() {
       () async {
         await baseline();
         final trigger = File('${fixture.path}/trigger');
-        final attempted = File('${fixture.path}/attempted');
+        final pendingTrigger = File('${trigger.path}.pending');
         final child = await Process.start('python3', [
           '-c',
-          'import os,sys,time; p=sys.argv[1]; a=sys.argv[2]\nwhile not os.path.exists(p): time.sleep(.002)\npath=open(p).read();open(a,"w").write("attempting");f=os.open(path,os.O_WRONLY|os.O_TRUNC);os.write(f,b"raced writer bytes");os.close(f)',
+          '''
+import os, sys, time
+
+trigger = sys.argv[1]
+while not os.path.exists(trigger):
+    time.sleep(.002)
+with open(trigger) as command:
+    path = command.read()
+with os.fdopen(os.open(path, os.O_WRONLY | os.O_TRUNC), 'wb') as target:
+    target.write(b'raced writer bytes')
+''',
           trigger.path,
-          attempted.path,
         ]);
+        final stderr = child.stderr.transform(utf8.decoder).join();
+        addTearDown(() async {
+          if (child.kill()) await child.exitCode;
+        });
         var broken = false;
         engine.evictions.barrier = (point, op, fd) {
           if (point != phase) {
             return;
           }
-          trigger.writeAsStringSync(
+          // Publish the complete command atomically so the writer cannot
+          // open the trigger before the target path has been written.
+          pendingTrigger.writeAsStringSync(
             point == 'before-quarantine' ? local().path : op.staged!,
           );
+          pendingTrigger.renameSync(trigger.path);
           // Generous for a slow runner: the child is a fresh interpreter.
-          final deadline = DateTime.now().add(const Duration(seconds: 15));
-          while (DateTime.now().isBefore(deadline)) {
+          final elapsed = Stopwatch()..start();
+          while (elapsed.elapsed < const Duration(seconds: 15)) {
             try {
               engine.artifacts.native.valid(fd);
             } on FileSystemException {
@@ -202,9 +219,16 @@ void main() {
           }
         };
         await engine.tick();
-        expect(broken, isTrue);
-        expect(await child.exitCode.timeout(const Duration(seconds: 15)), 0);
         engine.evictions.barrier = null;
+        if (!broken) child.kill();
+        final exit = await child.exitCode.timeout(const Duration(seconds: 15));
+        final errors = await stderr;
+        expect(
+          broken,
+          isTrue,
+          reason: 'Lease break at $phase. Writer exit $exit. $errors',
+        );
+        expect(exit, 0, reason: errors);
         if (phase == 'before-quarantine') {
           expect(local().readAsStringSync(), 'raced writer bytes');
           expect(

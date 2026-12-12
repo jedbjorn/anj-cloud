@@ -80,6 +80,9 @@ class AssembleCase(unittest.TestCase):
                                     "android_signer_sha256": CERTIFICATE}}
         self.apk = {"package": release.ANDROID_PACKAGE, "commit": self.commit, "code": self.code, "version": self.version}
         self.signer, self.listing, self.calls = CERTIFICATE, [[]], []
+        self.windows_run = {"id": 123, "head_sha": self.commit, "head_branch": "v" + self.version, "event": "push",
+                            "head_repository": {"full_name": REPOSITORY}, "status": "completed", "conclusion": "success"}
+        self.tag_setup = self.setup_program
         # The repository the profile names, as git reaches it in these tests.
         self.configured = self.origin
         # The checkout whose signing code must be committed: any clean full clone.
@@ -107,6 +110,24 @@ class AssembleCase(unittest.TestCase):
             if not signer[1]:
                 return subprocess.CompletedProcess(argv, 1, b"", b"DOES NOT VERIFY")
             return subprocess.CompletedProcess(argv, 0, certs(signer[2].decode()).encode(), b"")
+        if tool == "innoextract":
+            data = Path(argv[-1]).read_bytes()
+            if not data.startswith(release_fixture.SETUP):
+                return subprocess.CompletedProcess(argv, 1, b"", b"invalid setup")
+            extract = Path(argv[argv.index("--output-dir") + 1])
+            extract.mkdir()
+            (extract / "release.zip").write_bytes(data[len(release_fixture.SETUP):])
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if tool == "gh" and argv[1:3] == ["run", "download"]:
+            directory = Path(argv[argv.index("--dir") + 1])
+            for file in (self.packages["windows-x64"], self.tag_setup):
+                name = (f"anj-cloud-{self.commit[:12]}-windows-x86_64.zip"
+                        if file != self.tag_setup else release.WINDOWS_SETUP)
+                (directory / name).write_bytes(file.read_bytes())
+                (directory / f"{name}.sha256").write_text(f"{release.file_sha256(file)[1]}  {name}\n")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        if tool == "gh" and "/actions/workflows/" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"workflow_runs": [self.windows_run]}), "")
         if tool == "gh":
             if self.listing is None:
                 return subprocess.CompletedProcess(argv, 1, "", "could not connect")
@@ -170,7 +191,7 @@ class AssembleTests(AssembleCase):
                          sorted(sums))
         for name, digest in sums.items():
             self.assertEqual(hashlib.sha256((self.out / name).read_bytes()).hexdigest(), digest)
-        self.assertEqual(release_fixture.SETUP, (self.out / "AnJ-Cloud-Setup.exe").read_bytes())
+        self.assertEqual(self.setup_program.read_bytes(), (self.out / "AnJ-Cloud-Setup.exe").read_bytes())
 
     def test_the_android_package_is_signed_here_and_carries_the_profiles_certificate(self):
         self.assemble()
@@ -195,13 +216,17 @@ class AssembleTests(AssembleCase):
             self.assertNotIn(secret, data)
             self.assertNotIn(STORE_PASSWORD.encode(), data)
             self.assertEqual(0o644, entry.stat().st_mode & 0o777)
-        # GitHub is read, never written: git only reads the public repository, gh only lists releases.
+        # GitHub is read, never written: the three gh calls read run metadata, its artifact and release history.
         for argv in self.calls:
-            if argv[0] == "gh":
-                self.assertEqual(["gh", "api", "--paginate", "--slurp", f"repos/{REPOSITORY}/releases?per_page=100"], argv)
             if argv[0] == "git":
                 self.assertIn(argv[3], ("rev-parse", "status", "ls-remote", "fetch", "merge-base", "show"), argv)
-        self.assertEqual(1, len([argv for argv in self.calls if argv[0] == "gh"]))
+        lookup, download, releases = [argv for argv in self.calls if argv[0] == "gh"]
+        self.assertEqual(["gh", "api", "--hostname", "github.com"], lookup[:4])
+        self.assertEqual(f"repos/{REPOSITORY}/actions/workflows/windows-release.yml/runs?"
+                         f"branch=v{self.version}&event=push&head_sha={self.commit}&per_page=100", lookup[4])
+        self.assertEqual(["gh", "run", "download", "123", "--repo", f"github.com/{REPOSITORY}", "--name", "windows-release", "--dir"],
+                         download[:-1])
+        self.assertEqual(["gh", "api", "--paginate", "--slurp", f"repos/{REPOSITORY}/releases?per_page=100"], releases)
         # Both reads of the repository name the profile's, never the clone's origin.
         self.assertEqual([GITHUB_URL, GITHUB_URL], [argv[argv.index(GITHUB_URL)] for argv in self.calls
                                                     if argv[0] == "git" and argv[3] in ("ls-remote", "fetch")])
@@ -210,10 +235,24 @@ class AssembleTests(AssembleCase):
         self.assertEqual("v" + self.version, git(self.clone, "tag", "--list"))
         self.assertEqual(self.commits[1], git(self.origin, "rev-parse", "refs/tags/v" + self.version))
 
+    def test_manual_run_and_failed_tag_run_are_refused(self):
+        self.windows_run["event"] = "workflow_dispatch"
+        self.assert_refused("Could not verify the Windows release workflow run", windows_setup=None)
+        self.windows_run.update(event="push", conclusion="failure")
+        self.assert_refused("Windows release workflow run for the tag has not succeeded", windows_setup=None)
+        self.assertFalse(any(argv[:3] == ["gh", "run", "download"] for argv in self.calls))
+
+    def test_setup_with_foreign_payload_is_refused_even_from_a_successful_tag_run(self):
+        self.tag_setup = self.root / release.WINDOWS_SETUP
+        self.tag_setup.write_bytes(release_fixture.SETUP + b"a different zip")
+        self.assert_refused("setup carries a different zip", windows_setup=None)
+        self.assert_refused("setup carries a different zip", windows_setup=self.tag_setup, stand_in=self.origin)
+        self.assert_refused("differs from the Windows tag run artifact", windows_setup=self.setup_program)
+
     def test_a_missing_target_is_refused_and_writes_nothing(self):
         for target in sorted(TARGETS):
             with self.subTest(target=target):
-                self.assert_refused(f"all four platforms or nothing; missing: {target}",
+                self.assert_refused(f"all four platforms or nothing; missing: {target}", stand_in=self.origin,
                                     packages={**self.packages, target: None})
         self.assert_refused("missing: android-arm64, linux-x86_64", packages={
             name: path for name, path in self.packages.items() if name in ("windows-x64", "macos-arm64")})
@@ -225,7 +264,8 @@ class AssembleTests(AssembleCase):
         for target in sorted(SIGNED):
             with self.subTest(target=target):
                 self.assert_refused(f"The {target} package names source_head {other[:12]}, not the tagged release's "
-                                    f"{self.commit[:12]}", packages={**self.packages, target: made[target]})
+                                    f"{self.commit[:12]}", stand_in=self.origin,
+                                    packages={**self.packages, target: made[target]})
         self.apk["commit"] = other
         self.assert_refused(f"The android-arm64 package names source_head {other[:12]}")
 
@@ -315,7 +355,8 @@ class AssembleTests(AssembleCase):
         self.assert_refused("The linux-x86_64 package names version 2026.12.06.188", packages={
             **self.packages, "linux-x86_64": made["linux-x86_64"]})
         made, _setup = release_fixture.packages(self.root / "c", self.commit, self.code + 1, self.version, self.public.read_text())
-        self.assert_refused("The windows-x64 package names version_code 189, not the tagged release's 188", packages={
+        self.assert_refused("The windows-x64 package names version_code 189, not the tagged release's 188",
+                            stand_in=self.origin, packages={
             **self.packages, "windows-x64": made["windows-x64"]})
         self.apk["code"] = self.code + 5
         self.assert_refused("The android-arm64 package names version_code 193")
@@ -331,7 +372,9 @@ class AssembleTests(AssembleCase):
         for target in sorted(SIGNED):
             with self.subTest(target=target):
                 self.assert_refused(f"The {target} package's built-in release key is not the release key "
-                                    rf"\(it trusts {other['key_id']}\)", packages={**self.packages, target: made[target]})
+                                    rf"\(it trusts {other['key_id']}\)", stand_in=self.origin,
+                                    windows_setup=_setup if target == "windows-x64" else self.setup_program,
+                                    packages={**self.packages, target: made[target]})
         self.assert_refused("not the deployment profile's", profile={
             **self.profile, "release": {**self.profile["release"], "key_id": other["key_id"]}})
 
@@ -343,7 +386,7 @@ class AssembleTests(AssembleCase):
 
     def test_other_refusals_write_nothing(self):
         self.assert_refused("needs the deployment profile", profile={**self.profile, "placeholder": True})
-        self.assert_refused("--windows-setup", windows_setup=None)
+        self.assert_refused("--windows-setup", stand_in=self.origin, windows_setup=None)
         self.assert_refused("must be a private file", signing=self.public)
         self.assert_refused("min-client-version-code", min_client_version_code=self.code + 1)
         (self.clone / release.SERVER_LEVEL_PATH).write_text("SERVER_LEVEL = 1\nSERVER_LEVEL = 2\n")

@@ -1,12 +1,15 @@
 # Installing the clients
 
 Official Linux x86_64, macOS arm64, Windows x86_64 and Android arm64 clients are available from
-[GitHub Releases](https://github.com/jedbjorn/anj-cloud/releases). Download your artifact and its `.sha256`
+[GitHub Releases](https://github.com/jedbjorn/anj-cloud/releases). The [Windows setup](#windows)
+opens directly from the download. For the other packages, download your artifact and its `.sha256`
 file; compare the digest with the release page, then run the checksum command below. `SHA256SUMS` lists all
 artifacts in the release. Replace the example filenames and `<hex>` with the downloaded filename and digest.
 
 Official builds carry the maintainer's keys: the Android APK is signed with the maintainer's APK signing key,
-and the desktop apps embed the maintainer's Ed25519 update key (macOS builds are ad-hoc code-signed; Windows builds are not code-signed). They pair with any AnJ Cloud server: type your server
+and the desktop apps embed the maintainer's Ed25519 update key. macOS builds are ad-hoc code-signed.
+AnJ Arch-Tech LLC signs the Windows setup and the AnJ Cloud programs it installs. The clients pair with
+any AnJ Cloud server. Type your server
 address in the editable **Server** field at pairing. `https://gateway.example.com` is only the default text.
 In-app updates are downloaded from your paired gateway and only accept releases signed with those same
 keys (Ed25519 on desktop; the Android signing certificate on Android). A household that wants its own update
@@ -14,15 +17,14 @@ feed builds and signs its own clients; see [keys and releases](self-hosting/keys
 
 Linux and macOS commands below use the install managers from this repository's reviewed source, relative to
 the repository root. Obtain that source before installing; an archive checksum alone does not authenticate an
-installer script. On Windows the manager is a program inside the zip, so there the zip itself must be checked
-against the release page before anything in it is run.
+installer script. The same applies if you choose the [Windows zip](#windows-zip-and-manager).
 
 | Platform | Official download | Install |
 |---|---|---|
 | Linux x86_64 | `.tar.gz` | `linux_install.py` |
 | macOS (Apple silicon) | `.zip` | `anj-cloud-macos-install.sh` |
 | Android (arm64) | Signed `.apk` | Open APK on phone, or `adb install` |
-| Windows (x86_64) | `.zip` (early; tested on one Windows 10 machine) | `anj-cloud-manager.exe` from the zip |
+| Windows (x86_64) | [AnJ-Cloud-Setup.exe](https://github.com/jedbjorn/anj-cloud/releases/latest/download/AnJ-Cloud-Setup.exe) | Double-click and choose **Install** |
 
 ## Linux
 
@@ -117,6 +119,16 @@ Keep your signing keys safe; publish your signed updates through your gateway as
 
 ## Windows
 
+[Download AnJ-Cloud-Setup.exe](https://github.com/jedbjorn/anj-cloud/releases/latest/download/AnJ-Cloud-Setup.exe)
+and double-click it as your usual Windows user. The official setup is signed by AnJ Arch-Tech LLC.
+Choose **Install**. The app opens when setup finishes. On first install, enter your server address
+and code on the pairing screen.
+
+Setup installs for your account and adds AnJ Cloud to the Start menu and Programs and Features.
+The app starts at login in the notification area.
+
+### Windows zip and manager
+
 Download the Windows x86_64 zip and its checksum from [Releases](https://github.com/jedbjorn/anj-cloud/releases).
 The installer, `anj-cloud-manager.exe`, is inside the zip. A checksum cannot vouch for the program that checks
 it, so first compare the zip's SHA-256 with the value shown on the release page yourself, in PowerShell:
@@ -155,18 +167,20 @@ desktops. The official build updates itself in the app from your paired gateway,
 
 Not tested: Windows 11 or other Windows versions and machines; a profile path that is a short (8.3) or
 redirected folder; the official zip paired with a real server and updated in the app (the first official
-update will be the first time that path runs with the maintainer's key). The programs are not code-signed,
-so Windows may warn about an unknown publisher when you run a downloaded file.
+update will be the first time that path runs with the maintainer's key).
 
 ### Building your own Windows client
 
 Building needs Windows x86_64 with Visual Studio Build Tools 2022 (C++ workload and C++ ATL) and the pinned
-Flutter SDK (`apps/client/tool/windows/install.ps1` installs them on a build seat).
+Flutter SDK. Building the setup also needs Inno Setup 6.4.0.
+`apps/client/tool/windows/install.ps1` installs the toolchain on a build seat.
 
 ```powershell
 # in apps\client, after `flutter build windows --release`:
 powershell -File tool\windows\package.ps1 -SourceHead <40-hex commit>   # writes the zip and prints its SHA-256
-#   add -VersionCode <n> -Version <v> for a build that updates itself in the app (see below)
+#   add -VersionCode <n> -Version <v> to build a versioned zip
+#   build a setup from that zip, using the same displayed version:
+.\tool\windows\setup.ps1 -ZipPath <zip> -OutputDirectory <dir> -Version <v>
 ```
 
 Install it as above. `update <zip> --sha256 <hex>` refuses while the app runs.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the public release tag and verify the three client build outputs."""
+"""Validate the public release tag and verify the client build outputs."""
 
 import argparse
 import json
@@ -21,7 +21,8 @@ PUBLIC_REPOSITORY = "jedbjorn/anj-cloud"
 LINUX = "linux-x86_64"
 MACOS = "macos-arm64"
 ANDROID = "android-arm64"
-TARGETS = (LINUX, MACOS, ANDROID)
+WINDOWS = "windows-x64"
+TARGETS = (LINUX, MACOS, ANDROID, WINDOWS)
 TAG_REF = re.compile(r"refs/tags/v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*(?:-rc\.[1-9][0-9]*)?")
 
 
@@ -58,6 +59,20 @@ def tag_identity(repo, event, env):
             "version": version, "version_code": code, "run_id": run_id, "run_attempt": run_attempt}
 
 
+def windows_dispatch_identity(repo, event, env):
+    repository = env.get("GITHUB_REPOSITORY")
+    if (env.get("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or not repository
+            or event.get("repository", {}).get("full_name") != repository):
+        raise release.Refused("An unsigned Windows build requires a manual run in the current repository")
+    checkout = env.get("GITHUB_SHA", "")
+    commit = git(repo, "rev-parse", "HEAD")
+    if not re.fullmatch(r"[a-f0-9]{40}", checkout) or git(repo, "rev-parse", f"{checkout}^{{commit}}") != commit:
+        raise release.Refused("The checkout does not match the ref selected for the manual run")
+    code, version = client_version.release_version(repo, commit)
+    return {"source_head": commit, "version_code": code, "version": version}
+
+
 def check_identity(found, expected):
     for field in ("source_head", "version", "version_code"):
         if found[field] != expected[field]:
@@ -90,6 +105,16 @@ def check_unsigned_arm64(apk):
 def verify(target, staging, expected, public_key=None):
     commit, code, version = (expected[field] for field in ("source_head", "version_code", "version"))
     receipt = {"target": target, **expected}
+    if target == WINDOWS:
+        artifact = staging / f"anj-cloud-{commit[:12]}-windows-x86_64.zip"
+        facts, built_in, _, digest = release.windows_artifact_facts(artifact)
+        if built_in != public_key:
+            raise release.Refused("The Windows ZIP does not carry the verification key for this build")
+        check_identity(facts, expected)
+        checksum = artifact.with_name(artifact.name + ".sha256")
+        if checksum.read_text() != f"{digest}  {artifact.name}\n":
+            raise release.Refused("The Windows ZIP checksum does not match the archive")
+        return {"artifact": artifact, "checksum": checksum}
     if target == ANDROID:
         built = REPO / "apps/client/build/app/outputs/flutter-apk/app-release.apk"
         artifact = staging / f"anj-cloud-{version}.apk"
@@ -136,17 +161,21 @@ def main():
     args = parser.parse_args()
     try:
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        identity = tag_identity(REPO, event, os.environ)
-        profile = (apply_profile.public_build_profile(os.environ.get("ANJ_RELEASE_PUBLIC_KEY", ""))
-                   if args.target != ANDROID else None)
+        dispatch = args.target == WINDOWS and os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        identity = (windows_dispatch_identity(REPO, event, os.environ) if dispatch
+                    else tag_identity(REPO, event, os.environ))
+        profile = None
+        if args.target != ANDROID:
+            profile = ({"placeholder": True, "release": {}} if dispatch
+                       else apply_profile.public_build_profile(os.environ.get("ANJ_RELEASE_PUBLIC_KEY", "")))
         if args.command == "prepare":
             if git(REPO, "status", "--porcelain"):
-                raise release.Refused("The public release checkout must be clean")
-            if args.target == MACOS:
+                raise release.Refused("The release checkout must be clean")
+            if args.target in (MACOS, WINDOWS):
                 apply_profile.apply(REPO, profile)
             outputs = {field: identity[field] for field in ("source_head", "version", "version_code")}
         else:
-            key = release.parse_public(profile["release"]["public_key"]) if profile else None
+            key = release.parse_public(profile["release"]["public_key"]) if profile and not dispatch else None
             outputs = verify(args.target, args.staging, identity, key)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
             for field, value in outputs.items():

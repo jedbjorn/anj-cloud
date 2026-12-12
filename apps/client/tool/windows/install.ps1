@@ -5,6 +5,7 @@
 # installer itself puts in Program Files and ProgramData.
 #
 #   Flutter 3.47.9 (decision #102), verified by the release's SHA-256.
+#   Inno Setup 6.4.0, installed privately and verified by SHA-256.
 #   Visual Studio Build Tools 2022: the C++ desktop workload (VCTools with
 #   recommended components, which bring the Windows SDK) plus C++ ATL, which
 #   flutter_secure_storage_windows needs (its README).
@@ -80,4 +81,12 @@ foreach ($c in $components) {
   if (-not (Has $c)) { throw "missing Visual Studio component $c at $vsPath" }
   L "present at ${vsPath}: $c"
 }
+# The Windows seat driver can copy this script alone; the shared helper is
+# also available in the checkout sent by windows_seat.sh push.
+$innoInstaller = Join-Path $PSScriptRoot 'install-inno.ps1'
+if (-not (Test-Path $innoInstaller)) {
+  $innoInstaller = "$root\work\client\tool\windows\install-inno.ps1"
+}
+$compiler = & $innoInstaller
+L "present $compiler"
 L 'install done'

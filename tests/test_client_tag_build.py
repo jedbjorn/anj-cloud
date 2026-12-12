@@ -1,11 +1,13 @@
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 
 from deploy import client_version, release
-from release_fixture import git, linux_package, macos_package, public_repository
+from release_fixture import git, linux_package, macos_package, public_repository, windows_package
 from tool import client_tag_build as build
 
 
@@ -84,6 +86,27 @@ class TagIdentityTests(unittest.TestCase):
         with self.assertRaisesRegex(release.Refused, "new release tag push"):
             build.tag_identity(self.repo, {**self.event, "ref": branch}, {**self.env, "GITHUB_REF": branch})
 
+    def test_windows_dispatch_accepts_only_the_selected_commit_in_either_repository(self):
+        private, public = "example/anj-cloud-dev", build.PUBLIC_REPOSITORY
+        expected = {field: self.expected[field] for field in ("source_head", "version", "version_code")}
+        for repository in (private, public):
+            event = {"repository": {"full_name": repository}}
+            env = {**self.env, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": repository}
+            self.assertEqual(expected, build.windows_dispatch_identity(self.repo, event, env))
+            with self.assertRaisesRegex(release.Refused, "current repository"):
+                build.windows_dispatch_identity(self.repo, {"repository": {"full_name": "example/fork"}}, env)
+            with self.assertRaisesRegex(release.Refused, "requires a manual run"):
+                build.windows_dispatch_identity(self.repo, event, {**env, "GITHUB_EVENT_NAME": "push"})
+            with self.assertRaisesRegex(release.Refused, "does not match"):
+                build.windows_dispatch_identity(self.repo, event, {**env, "GITHUB_SHA": git(self.repo, "rev-parse", "HEAD^")})
+
+    def test_build_helper_imports_without_posix_file_locking(self):
+        subprocess.run(
+            [sys.executable, "-c", "import sys; sys.modules['fcntl'] = None; from tool import client_tag_build"],
+            cwd=build.REPO,
+            check=True,
+        )
+
 
 class PackageChecksTests(unittest.TestCase):
     def setUp(self):
@@ -133,6 +156,23 @@ class PackageChecksTests(unittest.TestCase):
                 with self.assertRaisesRegex(release.Refused, "checksum does not match"):
                     build.verify(target, directory, self.identity, self.key)
                 self.assertFalse(outputs["receipt"].exists())
+
+    def test_windows_checks_bundle_identity_and_rejects_a_key_in_a_manual_build(self):
+        for public_key in (self.key, None):
+            with self.subTest(signed=bool(public_key)):
+                artifact = windows_package(self.folder, self.commit, 187, self.version, self.key_text if public_key else "")
+                checksum = artifact.with_name(artifact.name + ".sha256")
+                _, digest = release.file_sha256(artifact)
+                checksum.write_text(f"{digest}  {artifact.name}\n")
+                self.assertEqual({"artifact": artifact, "checksum": checksum},
+                                 build.verify(build.WINDOWS, self.folder, self.identity, public_key))
+                with self.assertRaisesRegex(release.Refused, "verification key"):
+                    build.verify(build.WINDOWS, self.folder, self.identity, None if public_key else self.key)
+                with self.assertRaisesRegex(release.Refused, "version does not match"):
+                    build.verify(build.WINDOWS, self.folder, {**self.identity, "version": "other"}, public_key)
+                checksum.write_text("incorrect\n")
+                with self.assertRaisesRegex(release.Refused, "checksum does not match"):
+                    build.verify(build.WINDOWS, self.folder, self.identity, public_key)
 
     def apk(self, *, abi="arm64-v8a", machine=b"\xb7\x00", signed=False, apk_block=False, omit=()):
         path = self.folder / "test.apk"

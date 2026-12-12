@@ -1,0 +1,171 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  signed:
+    name: Signed Windows x86_64
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'jedbjorn/anj-cloud' && github.event.repository.private == false && github.event.created && github.event.deleted == false
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_CORE_OUTPUT: none
+    steps:
+      - &checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.14'
+      - &prepare
+        name: Check release source and apply the build profile
+        id: release
+        env:
+          ANJ_RELEASE_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.ANJ_RELEASE_PUBLIC_KEY || '' }}
+        run: python tool/client_tag_build.py windows-x64 prepare
+      - &flutter
+        uses: ./.github/actions/install-release-flutter
+      - &stage
+        name: Build and stage the Windows app and manager
+        id: stage
+        working-directory: apps/client
+        env:
+          SOURCE_HEAD: ${{ steps.release.outputs.source_head }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath
+          if ($LASTEXITCODE -or -not $vs) { throw 'Visual Studio 2022 requires x86/x64 C++ tools and ATL' }
+          flutter pub get --enforce-lockfile
+          if ($LASTEXITCODE) { throw 'Could not resolve locked Flutter packages' }
+          flutter build windows --release --no-pub
+          if ($LASTEXITCODE) { throw 'Windows release build failed' }
+
+          $out = Join-Path $env:RUNNER_TEMP 'package'
+          ./tool/windows/package.ps1 -SourceHead $env:SOURCE_HEAD -Source $PWD.Path -Out $out -Vs $vs -Flutter $env:FLUTTER_SDK -StageOnly
+          $top = 'anj-cloud-windows-x86_64-' + $env:SOURCE_HEAD.Substring(0, 12)
+          $stage = Join-Path $out $top
+          Get-ChildItem -LiteralPath $stage -Filter '*.dll' -File | Where-Object Name -ne 'anj_rootfs.dll' | ForEach-Object {
+            [pscustomobject]@{ name = $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+          } | Export-Csv -LiteralPath "$env:RUNNER_TEMP\windows-runtimes.csv" -NoTypeInformation
+          "vs=$vs" >> $env:GITHUB_OUTPUT
+          "top=$top" >> $env:GITHUB_OUTPUT
+          "directory=$stage" >> $env:GITHUB_OUTPUT
+      - &login
+        name: Log in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the first-party Windows binaries
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE }}
+          files: |
+            ${{ steps.stage.outputs.directory }}\anj_cloud.exe
+            ${{ steps.stage.outputs.directory }}\anj-cloud-manager.exe
+            ${{ steps.stage.outputs.directory }}\anj_rootfs.dll
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: AnJ Cloud
+          cache-dependencies: false
+          exclude-environment-credential: true
+      - &package
+        name: Package the ZIP and build the setup around it
+        id: package
+        working-directory: apps/client
+        env:
+          SOURCE_HEAD: ${{ steps.release.outputs.source_head }}
+          VERSION_CODE: ${{ steps.release.outputs.version_code }}
+          VERSION: ${{ steps.release.outputs.version }}
+          VS: ${{ steps.stage.outputs.vs }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'package'
+          ./tool/windows/package.ps1 -SourceHead $env:SOURCE_HEAD -VersionCode $env:VERSION_CODE -Version $env:VERSION -Out $out -Vs $env:VS -ArchiveOnly
+          $zip = Join-Path $out ('anj-cloud-' + $env:SOURCE_HEAD.Substring(0, 12) + '-windows-x86_64.zip')
+          $compiler = ./tool/windows/install-inno.ps1 -Directory (Join-Path $env:RUNNER_TEMP 'inno')
+          ./tool/windows/setup.ps1 -ZipPath $zip -OutputDirectory $out -Version $env:VERSION -Compiler $compiler
+          "setup=$(Join-Path $out 'AnJ-Cloud-Setup.exe')" >> $env:GITHUB_OUTPUT
+      - *login
+      - name: Sign AnJ Cloud Setup
+        uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2
+        with:
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE }}
+          files: ${{ steps.package.outputs.setup }}
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: AnJ Cloud
+          cache-dependencies: false
+          exclude-environment-credential: true
+      - &bundle
+        name: Verify the ZIP release identity, key and receipt
+        id: bundle
+        env:
+          ANJ_RELEASE_PUBLIC_KEY: ${{ github.event_name == 'push' && vars.ANJ_RELEASE_PUBLIC_KEY || '' }}
+        run: python tool/client_tag_build.py windows-x64 verify "$env:RUNNER_TEMP\package"
+      - &verify
+        name: Verify shipped Authenticode signatures and checksum the setup
+        env:
+          ZIP_PATH: ${{ steps.bundle.outputs.artifact }}
+          TOP: ${{ steps.stage.outputs.top }}
+          SETUP_PATH: ${{ steps.package.outputs.setup }}
+        run: |
+          $verified = Join-Path $env:RUNNER_TEMP 'verify-windows'
+          New-Item -ItemType Directory -Path $verified | Out-Null
+          tar.exe -xf $env:ZIP_PATH -C $verified
+          if ($LASTEXITCODE) { throw 'Cannot extract the release ZIP' }
+          $signed = $env:GITHUB_EVENT_NAME -eq 'push'
+          ./apps/client/tool/windows/verify-release.ps1 -BundlePath (Join-Path $verified $env:TOP) -SetupPath $env:SETUP_PATH -RuntimeHashes "$env:RUNNER_TEMP\windows-runtimes.csv" -Signed:$signed
+          $sha = (Get-FileHash -LiteralPath $env:SETUP_PATH -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$env:SETUP_PATH.sha256" -Encoding Ascii -Value "$sha  AnJ-Cloud-Setup.exe"
+      - &upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-release
+          path: |
+            ${{ steps.bundle.outputs.artifact }}
+            ${{ steps.bundle.outputs.checksum }}
+            ${{ steps.package.outputs.setup }}
+            ${{ steps.package.outputs.setup }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  unsigned:
+    name: Unsigned Windows x86_64
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *python
+      - *prepare
+      - *flutter
+      - *stage
+      - *package
+      - *bundle
+      - *verify
+      - *upload

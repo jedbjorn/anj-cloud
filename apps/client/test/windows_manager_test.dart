@@ -155,6 +155,7 @@ final top = 'anj-cloud-windows-x86_64-${source.substring(0, 12)}';
 Map<String, List<int>> bundle({
   String build = 'one',
   String platform = 'Windows x86_64',
+  int? versionCode,
 }) {
   final files = <String, List<int>>{
     for (final name in requiredFiles) name: utf8.encode('$name $build'),
@@ -163,6 +164,7 @@ Map<String, List<int>> bundle({
   final receipt = {
     'platform': platform,
     'source_head': source,
+    'version_code': ?versionCode,
     'files_sha256': {
       for (final e in files.entries) e.key: sha256.convert(e.value).toString(),
     },
@@ -216,6 +218,54 @@ void main() {
       ['$source-$sha'],
     );
   });
+
+  test(
+    'setup keeps the active release while busy and never downgrades',
+    () async {
+      final (first, firstSha) = archive(
+        zipOf(bundle(versionCode: 1)),
+        'old.zip',
+      );
+      final (second, secondSha) = archive(
+        zipOf(bundle(versionCode: 2)),
+        'new.zip',
+      );
+      await manager.install(first, firstSha, fromSetup: true);
+      final active = manager.activeState();
+      final shortcut = host.shortcuts[manager.layout.shortcut];
+      final run = host.run;
+      final uninstall = host.uninstall;
+
+      host.busy = true;
+      final same = await manager.install(first, firstSha, fromSetup: true);
+      expect(same['setup_outcome'], 'same');
+      await expectLater(
+        manager.install(second, secondSha, fromSetup: true),
+        throwsA(isA<Busy>()),
+      );
+      expect(manager.activeState(), active);
+      expect(host.shortcuts[manager.layout.shortcut], shortcut);
+      expect(host.run, run);
+      expect(host.uninstall, uninstall);
+      expect(
+        Directory(manager.layout.release('$source-$secondSha')).existsSync(),
+        isFalse,
+      );
+
+      host.busy = false;
+      final upgraded = await manager.install(
+        second,
+        secondSha,
+        fromSetup: true,
+      );
+      expect(upgraded['setup_outcome'], isNull);
+      expect(upgraded['release'], '$source-$secondSha');
+      expect(upgraded['profile'], active!['profile']);
+      final newer = await manager.install(first, firstSha, fromSetup: true);
+      expect(newer['setup_outcome'], 'newer');
+      expect(manager.activeState()!['release'], '$source-$secondSha');
+    },
+  );
 
   test('a wrong SHA-256 or an elevated manager changes nothing', () async {
     final (path, _) = archive(zipOf(bundle()));

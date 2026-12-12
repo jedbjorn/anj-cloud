@@ -300,6 +300,7 @@ class Manager {
     String archive,
     String expected, {
     bool update = false,
+    bool fromSetup = false,
   }) async {
     _refuseElevated();
     if (!RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(expected)) {
@@ -321,7 +322,33 @@ class Manager {
         ..createSync();
       try {
         final (top, receipt) = _extract(archive, sha, stage);
-        return _activate(top, receipt, sha, previous);
+        if (fromSetup) {
+          final candidate = receipt['version_code'];
+          if (candidate is! int || candidate <= 0) {
+            throw Refused('The setup package has no release version.');
+          }
+          if (previous != null) {
+            final current = _installedVersionCode(
+              layout.release(previous['release'] as String),
+            );
+            if (current >= candidate) {
+              return {
+                ...previous,
+                'setup_outcome': current == candidate ? 'same' : 'newer',
+              };
+            }
+          }
+        }
+        final installed = _activate(
+          top,
+          receipt,
+          sha,
+          previous,
+          underLock: fromSetup && previous != null,
+        );
+        return fromSetup && previous == null
+            ? {...installed, 'setup_outcome': 'first'}
+            : installed;
       } finally {
         if (stage.existsSync()) {
           host.seal(stage.path, readOnly: false);
@@ -853,14 +880,20 @@ class Manager {
     };
   }
 
-  Future<Map<String, Object?>> run({bool background = false}) async {
+  Future<Map<String, Object?>> run({
+    bool background = false,
+    bool afterSetup = false,
+  }) async {
     _refuseElevated();
     final state = activeState();
     if (state == null) {
       throw Refused('AnJ Cloud is not installed by this manager.');
     }
     final c = _commands(state);
-    final pid = await host.start(c.client, [if (background) '--background']);
+    final pid = await host.start(c.client, [
+      if (background) '--background',
+      if (!background && afterSetup) '--after-setup',
+    ]);
     return {'pid': pid, 'release': state['release'], 'background': background};
   }
 

@@ -4,7 +4,8 @@ description: Install and verify the pinned Flutter and Dart SDK for the release 
 runs:
   using: composite
   steps:
-    - shell: bash
+    - if: runner.os != 'Windows'
+      shell: bash
       run: |
         set -euo pipefail
         version=3.47.9
@@ -37,3 +38,32 @@ runs:
         '
         echo "FLUTTER_SDK=$sdk" >> "$GITHUB_ENV"
         echo "$sdk/bin" >> "$GITHUB_PATH"
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $version = '3.47.9'
+        $download = Join-Path $env:RUNNER_TEMP "flutter_windows_${version}-stable.zip"
+        $uri = "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_${version}-stable.zip"
+        curl.exe --fail --silent --show-error --location --retry 3 $uri --output $download
+        if ($LASTEXITCODE) { throw 'Flutter download failed' }
+        $want = 'd8e2b5977e09082c6440f89dc1aa887b94c8fbcc3b39222797046295a3f68a9e'
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $want) {
+          throw 'Flutter download hash mismatch'
+        }
+        tar.exe -xf $download -C $env:RUNNER_TEMP
+        if ($LASTEXITCODE) { throw 'Flutter extraction failed' }
+        Remove-Item -LiteralPath $download
+        $sdk = Join-Path $env:RUNNER_TEMP 'flutter'
+        git config --global --add safe.directory ($sdk.Replace('\', '/'))
+        if ($LASTEXITCODE) { throw 'Cannot configure the Flutter SDK safe directory' }
+        # On Windows the cold bootstrap writes pub progress to stdout.
+        & "$sdk\bin\flutter.bat" --suppress-analytics --version
+        if ($LASTEXITCODE) { throw 'Flutter SDK bootstrap failed' }
+        $metadata = & "$sdk\bin\flutter.bat" --suppress-analytics --version --machine
+        if ($LASTEXITCODE) { throw 'Cannot read the Flutter SDK version' }
+        $sdkVersion = $metadata | Out-String | ConvertFrom-Json
+        if ($sdkVersion.frameworkVersion -ne $version -or ($sdkVersion.dartSdkVersion -split '\s+')[0] -ne '3.13.7') {
+          throw 'Flutter or Dart version mismatch'
+        }
+        "FLUTTER_SDK=$sdk" >> $env:GITHUB_ENV
+        "$sdk\bin" >> $env:GITHUB_PATH

@@ -113,14 +113,31 @@ and looks again at every run. After the server is upgraded, the next run publish
 hand. `requires_server` is not signed: changing it can delay or hasten an offer, and cannot make a device
 install anything your release key did not sign.
 
+## Build the Windows release
+
+The [Windows release workflow](../.github/workflows/windows-release.yml) runs when the public
+repository receives a release tag. The tag must name a commit on public `main` and match the release
+version calculated from that commit. Both `v<version>` and `v<version>-rc.<n>` build and sign. To test
+an unsigned setup, run the workflow manually on the development branch in GitHub Actions.
+
+The workflow uses pinned Flutter and Inno Setup. On release tags the `signing` environment supplies
+the Ed25519 release public key and access to Azure Artifact Signing. The workflow signs
+`anj_cloud.exe`, `anj-cloud-manager.exe` and `anj_rootfs.dll`, then builds the zip and records their
+signed digests in its receipt. It builds `AnJ-Cloud-Setup.exe` around those exact zip bytes and signs the
+setup. It checks all four signatures for a valid timestamp and publisher AnJ Arch-Tech LLC. The
+run uploads the zip, setup and their two checksum files as `windows-release`.
+
 ## Prepare a public release
 
-One command checks and signs all four platforms. It takes the four packages built for the tag `v<version>` in
-the public repository, writes a release directory, and sends nothing to GitHub:
+One command assembles the four clients built for the tag `v<version>`. It checks the three packages
+you supply and downloads the Windows zip and setup from the latest Windows release workflow run
+for the tag and commit, after it succeeds. Run it with the GitHub CLI and an `innoextract` build that supports Inno Setup
+6.4.0 (the [upstream source](https://github.com/dscharrer/innoextract/tree/6e9e34ed0876014fdb46e684103ef8c3605e382e)
+supports it). The command writes a local release directory.
 
 ```bash
 python3 deploy/release.py assemble --version <version> --public-repo <a full clone> \
-    --linux <tar.gz> --windows <zip> --macos <zip> --android <unsigned apk> --windows-setup AnJ-Cloud-Setup.exe \
+    --linux <tar.gz> --macos <zip> --android <unsigned apk> \
     --out /absolute/absent/dir
 ```
 
@@ -128,8 +145,9 @@ The public repository is the one your profile names (`[repo] github`): the tag, 
 are all read there. The clone only holds the objects; where its own `origin` points does not matter.
 
 It refuses, and writes nothing, unless: the tag exists in the public repository and names a commit on its
-`main` (this tool never creates the tag); all four targets are given and name that commit, the version and the
-commit's release number; each desktop package trusts your release key and that key's id equals `key_id` in your
+`main` (this tool never creates the tag); all four targets name that commit, version and release number;
+the Windows zip and setup match the tag run's checksums and extracting the setup yields the same zip;
+each desktop package trusts your release key and that key's id equals `key_id` in your
 profile; and the release number is above every release of the repository. It signs the Android package, which
 is built unsigned in public, with your keystore and confirms the certificate equals `android_signer_sha256`.
 The directory then holds the packages, their `.sha256` files, the four signed manifests, the Windows setup with

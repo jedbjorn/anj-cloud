@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -39,6 +41,41 @@ void main() {
       controller.dispose();
     },
   );
+  testWidgets(
+    'setup waits for the profile and opens pairing only if unpaired',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      for (final state in ['unpaired', 'paired']) {
+        final ready = Completer<bool>();
+        final controller = ClientController(
+          Directory('/unused-setup-profile'),
+          secrets: MemorySecrets(),
+          nativeLibrary: testNativeLibrary,
+        );
+        await tester.pumpWidget(
+          CloudApp(controller: controller, setupPairingReady: ready.future),
+        );
+        expect(find.byKey(const ValueKey('pair-code')), findsNothing);
+        controller.pairingState = state;
+        ready.complete(true);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('pair-code')),
+          state == 'unpaired' ? findsOneWidget : findsNothing,
+        );
+        if (state == 'unpaired') {
+          await tester.tap(find.text('Close'));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const ValueKey('pair-code')), findsNothing);
+        }
+        await tester.pumpWidget(const SizedBox());
+        controller.dispose();
+      }
+    },
+  );
+
   testWidgets('pairing help describes permanent credentials', (tester) async {
     // The dialog's form is taller than the default 800x600 test surface.
     tester.view.physicalSize = const Size(1280, 900);

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from deploy import client_version, deployment_profile  # noqa: E402
 from deploy.release import GITHUB_REPOSITORY, Refused, public_remote  # noqa: E402
+from tool import export_gate, publish_release  # noqa: E402
 
 MAIN = "refs/heads/main"
 DEFAULT_KEY = "~/.local/share/anj-cloud/publish-key"
@@ -287,6 +289,11 @@ def publish_tag(export, remote, settings, stand_in, commit, rc, env, reader):
     print(f"Tag {tag} points to {commit}.")
 
 
+def interrupt_release(_signal, _frame):
+    # A normal termination takes the same rollback path as Ctrl-C.
+    raise KeyboardInterrupt
+
+
 def main(argv=None, *, checkout=ROOT, ci_reader=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -297,7 +304,8 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
     source.add_argument("--stand-in-repo", type=Path)
     source.add_argument("--tag", action="store_true")
     source.add_argument("--rc", type=int)
-    # Register the release-directory command here when release publication is implemented.
+    release = commands.add_parser("release", help="publish a checked assembled release", allow_abbrev=False)
+    release.add_argument("directory", type=Path)
     args = parser.parse_args(argv)
     publishing = args.command == "source"
     if publishing and args.rc is not None and (not args.tag or args.rc < 1):
@@ -306,6 +314,16 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
         profile = deployment_profile.load()
         if profile["placeholder"]:
             raise Refused("A real deployment profile is required to check household values.")
+        if args.command == "release":
+            source_commit(checkout, None, True, publish_release.PUBLIC_REPOSITORY, None)
+            git(checkout, "ls-files", "--error-unmatch", "--", "tool/publish_release.py", "tool/release_gate.py",
+                message="The running release tools must be tracked on development main.")
+            previous = signal.signal(signal.SIGTERM, interrupt_release)
+            try:
+                publish_release.publish(args.directory, profile, isolated_git_env())
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            return 0
         settings = profile["repo"]
         if not GITHUB_REPOSITORY.fullmatch(settings["github"]):
             raise Refused("Invalid public repository in the deployment profile.")
@@ -321,11 +339,14 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
                 published = publish_tree(export, remote, settings, stand_in, commit, env)
                 if args.tag:
                     publish_tag(export, remote, settings, stand_in, published, args.rc, env, ci_reader)
-    except Refused as error:
+    except (Refused, export_gate.GateError) as error:
         print(f"Refused: {error}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
-        print("Refused: could not read the configuration or complete the Git operation.", file=sys.stderr)
+        print("Refused: could not read the configuration or complete the operation.", file=sys.stderr)
         return 1
     return 0
 

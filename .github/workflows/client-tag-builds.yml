@@ -110,8 +110,10 @@ jobs:
           export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
           flutter config --jdk-dir "$JAVA_HOME"
           flutter pub get --enforce-lockfile
-          flutter build apk --release --no-pub --target-platform android-arm64 \
+          # The build must regenerate the release plugin registrant after pub get.
+          flutter build apk --release --target-platform android-arm64 \
             --build-number "$RELEASE_CODE" --build-name "$RELEASE_VERSION"
+          git diff --exit-code -- pubspec.lock
       - name: Verify the APK and record its lineage
         id: artifact
         run: python3 tool/client_tag_build.py android-arm64 verify "$RUNNER_TEMP/package"

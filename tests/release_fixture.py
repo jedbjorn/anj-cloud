@@ -137,10 +137,11 @@ def packages(directory, commit, code, version, key_text, *, real_android=False):
     else:
         android = directory / f"anj-cloud-{version}-unsigned.apk"
         android.write_bytes(b"PK\x03\x04 unsigned test package " + commit.encode())
+    windows = windows_package(directory, commit, code, version, key_text)
     setup = directory / release.WINDOWS_SETUP
-    setup.write_bytes(SETUP)
+    setup.write_bytes(SETUP + windows.read_bytes())
     return {"linux-x86_64": linux_package(directory, commit, code, version, key_text),
-            "windows-x64": windows_package(directory, commit, code, version, key_text),
+            "windows-x64": windows,
             "macos-arm64": macos_package(directory, commit, code, version, key_text),
             "android-arm64": android}, setup
 

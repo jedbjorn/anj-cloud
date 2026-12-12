@@ -40,11 +40,30 @@ void main(List<String> arguments) {
 
 /// Runs the command and prints its answer; returns the exit code.
 Future<int> _main(List<String> arguments) async {
+  final fromSetup =
+      arguments.isNotEmpty &&
+      arguments.first == 'install' &&
+      arguments.contains('--from-setup');
   try {
-    final result = await _dispatch(arguments);
+    final result = await _dispatch(arguments, fromSetup: fromSetup);
     await _say(stdout, const JsonEncoder.withIndent('  ').convert(result));
+    // Setup uses exit codes for the expected repeat-run outcomes; the normal
+    // manager still prints the full command output for logging.
+    if (fromSetup && result is Map) {
+      switch (result['setup_outcome']) {
+        case 'same':
+          return 10;
+        case 'newer':
+          return 11;
+        case 'first':
+          return 13;
+      }
+    }
     // apply-update answers a refused hand-over as an outcome, not an error.
     return result is Map && result['ok'] == false ? 1 : 0;
+  } on Busy catch (error) {
+    await _say(stderr, 'anj-cloud-manager: $error');
+    return fromSetup ? 12 : 1;
   } on Refused catch (error) {
     await _say(stderr, 'anj-cloud-manager: $error');
     return 1;
@@ -67,7 +86,10 @@ Future<void> _say(IOSink sink, String text) async {
   }
 }
 
-Future<Object?> _dispatch(List<String> arguments) async {
+Future<Object?> _dispatch(
+  List<String> arguments, {
+  required bool fromSetup,
+}) async {
   final manager = Manager(WindowsHost());
   manager.sweep();
   String? option(String name) {
@@ -82,9 +104,17 @@ Future<Object?> _dispatch(List<String> arguments) async {
       if (arguments.length < 2 || sha == null) {
         throw Refused('Usage: $command <archive.zip> --sha256 <hex>');
       }
-      return manager.install(arguments[1], sha, update: command == 'update');
+      return manager.install(
+        arguments[1],
+        sha,
+        update: command == 'update',
+        fromSetup: fromSetup,
+      );
     case 'run':
-      return manager.run(background: arguments.contains('--background'));
+      return manager.run(
+        background: arguments.contains('--background'),
+        afterSetup: arguments.contains('--after-setup'),
+      );
     case 'status':
       return manager.status();
     case 'apply-update':
