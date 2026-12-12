@@ -74,11 +74,12 @@ fi
 commit=$(git rev-parse --verify HEAD 2>/dev/null) || fail "the checkout has no commit"
 
 # Paths that never leave the private repository: the engine and agent files, the private
-# plan, and the Android probe spike with its run results. A path ending in / is a directory prefix.
+# plan, the signing setup, and the Android probe spike with its run results. A path ending in / is a directory prefix.
 exclude=(
   sc CLAUDE.md AGENTS.md opencode.json
   .sc-state/ .subfloor/ .super-coder/ .claude/ .agents/ .opencode/ shared/ specs_sc/ docs_sc/
   docs/implementation-plan.md
+  tool/configure_signing.py tests/test_configure_signing.py
   apps/android-probe/
 )
 excluded=()

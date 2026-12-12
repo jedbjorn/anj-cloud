@@ -97,7 +97,9 @@ jobs:
           distribution: temurin
           java-version: '21'
       - name: Install Android SDK packages
-        run: sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --install \
+            'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
       - name: Build an unsigned Android arm64 APK
         working-directory: apps/client
         env:

@@ -309,6 +309,33 @@ sys.stdin.readline()
 
 
 class PackageProvenance(unittest.TestCase):
+    def test_build_output_is_extracted_with_host_ownership(self):
+        def docker_results(args, *, cwd, stdout, check):
+            self.assertEqual(args[:3], ["docker", "run", "--rm"])
+            self.assertTrue(check)
+            self.assertTrue(all(arg.endswith(",readonly") for arg in args if arg.startswith("type=bind,")))
+            with tarfile.open(fileobj=stdout, mode="w") as archive:
+                directory = tarfile.TarInfo("bundle")
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+                directory.uid = 65534
+                archive.addfile(directory)
+                data = b"fixture runner"
+                binary = tarfile.TarInfo("bundle/anj_cloud")
+                binary.size, binary.mode = len(data), 0o755
+                binary.uid = 65534
+                archive.addfile(binary, io.BytesIO(data))
+
+        with tempfile.TemporaryDirectory(prefix="anj-package-results-") as temporary:
+            staging = Path(temporary)
+            with patch.object(package_linux.subprocess, "run", docker_results):
+                result = package_linux.build_bundle(staging, staging / "sdk", "fixture-image")
+            directory = result / "bundle"
+            binary = directory / "anj_cloud"
+            self.assertEqual(directory.stat().st_uid, os.getuid())
+            self.assertEqual(binary.stat().st_uid, os.getuid())
+            self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(binary.read_bytes(), b"fixture runner")
+
     def test_bundled_manager_comes_from_committed_blob_despite_worktree_edit(self):
         with tempfile.TemporaryDirectory(prefix='anj-manager-source-') as temporary:
             root = Path(temporary)

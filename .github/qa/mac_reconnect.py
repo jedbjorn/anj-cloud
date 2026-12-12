@@ -1,0 +1,402 @@
+import asyncio
+import hashlib
+import ipaddress
+import json
+import os
+import secrets
+from pathlib import Path
+import signal
+import sqlite3
+import statistics
+import subprocess
+import sys
+import time
+
+TASK = Path(sys.argv[1]).resolve()
+APP = TASK / 'installed' / 'AnJ Cloud.app'
+EXE = APP / 'Contents/MacOS/AnJ Cloud'
+PROFILE = TASK / 'profile'
+PARENT = TASK / 'parent'
+ROOT = PARENT / 'anj-cloud'
+DATABASE = PROFILE / 'manifest.sqlite'
+SECURITY = '/usr/bin/security'
+KEYCHAIN = Path.home() / 'Library/Keychains/login.keychain-db'
+SERVICE = 'cloud.anj.anj-cloud'
+RESULT = TASK / 'guest-results.json'
+
+
+def settings(values):
+    with sqlite3.connect(DATABASE) as db:
+        db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        db.executemany('INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)', values.items())
+
+
+def event_time(event):
+    return round(event['elapsedMicros'] / 1000, 3)
+
+
+def observed(event, name, **details):
+    return event['event'] == name and all(event.get(key) == value for key, value in details.items())
+
+
+def events_since(before):
+    output = []
+    for path in (PROFILE / 'sync-timing').glob('*.jsonl'):
+        if path not in before:
+            for line in path.read_text().splitlines():
+                try:
+                    output.append(json.loads(line))
+                except json.JSONDecodeError:
+                    pass
+    return sorted(output, key=lambda event: event['elapsedMicros'])
+
+
+def kill_own_process(process):
+    if not process.request_stop():
+        return 'stopped before the request'
+    try:
+        process.wait(22)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(4)
+        return 'forced'
+    return 'stopped after the request'
+
+
+class LaunchedApplication:
+    def __init__(self, path):
+        arguments = [str(EXE), '--profile-dir', str(PROFILE), '--default-root', str(PARENT)]
+        self.pid = None
+        self.returncode = None
+        destination = path.open('wb')
+        destination.close()
+        subprocess.run(['/usr/bin/open', '-n', '-F', '--stdout', str(path), '--stderr', str(path),
+                        str(APP), '--args', *arguments[1:]], check=True, timeout=8)
+        until = time.monotonic() + 8
+        while time.monotonic() < until:
+            output = subprocess.check_output(['/bin/ps', '-A', '-ww', '-o', 'pid=,command='], text=True)
+            target = ' '.join(arguments)
+            for row in output.splitlines():
+                pid, _, command = row.strip().partition(' ')
+                if command.lstrip() == target:
+                    self.pid = int(pid)
+                    return
+            time.sleep(0.03)
+        raise RuntimeError('No matching isolated LaunchServices process was found')
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            self.returncode = 0
+        return self.returncode
+
+    def request_stop(self):
+        try:
+            os.kill(self.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def kill(self):
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        while self.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self.poll() is None:
+            raise subprocess.TimeoutExpired(str(EXE), timeout)
+        return self.returncode
+
+
+def launch(label, paired):
+    preexisting = set((PROFILE / 'sync-timing').glob('*.jsonl'))
+    window = None
+    result = {}
+    with (TASK / f'client-{label}.log').open('wb') as stdout:
+        start = time.monotonic()
+        process = LaunchedApplication(Path(stdout.name))
+        result['pid'] = process.pid
+        try:
+            keys = ['firstScreen'] + (['rootReply', 'connected', 'settled', 'upToDate'] if paired else [])
+            end = start + (27 if paired else 15)
+            window_poll = start
+            while time.monotonic() < end and process.poll() is None:
+                current = events_since(preexisting)
+                first = next((e for e in current if observed(e, 'firstScreen')), None)
+                if first:
+                    result['firstScreen'] = event_time(first)
+                if paired:
+                    for key, name, details in [
+                        ('rootReply', 'rootReply', {'authenticated': True}),
+                        ('connected', 'visibleStatus', {'status': 'checkingChanges'}),
+                        ('settled', 'passCheckpoint', {'current': True, 'listed': True, 'completed': True}),
+                        ('upToDate', 'visibleStatus', {'status': 'upToDate'}),
+                    ]:
+                        match = next((e for e in current if observed(e, name, **details)), None)
+                        if match:
+                            result[key] = event_time(match)
+                            if key == 'connected':
+                                result['connected_state'] = match['status']
+                            if key == 'settled':
+                                result['checkpoint'] = {field: match.get(field) for field in [
+                                    'folderReads', 'shareReads', 'foldersReused', 'listingReason',
+                                    'uploads', 'downloads', 'transferErrors', 'dbWriteMicros']}
+                now = time.monotonic()
+                if window is None and now >= window_poll:
+                    seen = subprocess.run([str(TASK / 'window_check'), str(process.pid)],
+                                          capture_output=True, text=True, timeout=4)
+                    if seen.returncode == 0:
+                        first_window = json.loads(seen.stdout.splitlines()[0])
+                        window = {'elapsed_ms_at_poll': round((time.monotonic() - start) * 1000, 3),
+                                  'width': first_window['bounds']['Width'],
+                                  'height': first_window['bounds']['Height']}
+                    window_poll = now + 0.1
+                if window is not None and all(key in result for key in keys if key != 'connected') and (paired or (ROOT.exists() and any(observed(e, 'passCheckpoint') for e in current))):
+                    break
+                time.sleep(0.03)
+            result['window'] = window
+            final_events = events_since(preexisting)
+            result['statuses'] = [e['status'] for e in final_events if observed(e, 'visibleStatus')]
+            result['local_verification_bytes'] = sum(e.get('bytes', 0) for e in final_events
+                                                     if observed(e, 'localVerification'))
+            result['missing'] = [key for key in keys if key not in result]
+            result['native_events'] = sorted({e['event'] for e in events_since(preexisting)})
+            return result
+        finally:
+            result['process_termination'] = kill_own_process(process)
+
+
+def fingerprint():
+    path = ROOT / 'Resident' / 'verified.txt'
+    with sqlite3.connect(DATABASE) as db:
+        rows = {name: json.loads(value) for name, value in db.execute(
+            "SELECT path, body FROM entries WHERE path IN ('Resident/verified.txt','Cloud/selected.txt')")}
+    resident = rows.get('Resident/verified.txt', {})
+    cloud = rows.get('Cloud/selected.txt', {})
+    resident_sha256 = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+    return {'resident_bytes': path.stat().st_size if path.is_file() else None,
+            'resident_sha256': resident_sha256,
+            'resident_verified': bool(resident.get('expectedPresent') and resident.get('etag')
+                                      and resident_sha256 == resident.get('localHash') == resident.get('baselineHash')),
+            'resident_status': resident.get('status'),
+            'cloud_present': (ROOT / 'Cloud' / 'selected.txt').exists(),
+            'cloud_catalogued': bool(cloud.get('etag')),
+            'cloud_status': cloud.get('status')}
+
+
+def checked(result):
+    if result['missing'] or result['window'] is None or result['process_termination'] != 'stopped after the request':
+        raise RuntimeError('Native launch did not reach expected screen or sync state')
+
+
+def summary(samples):
+    result = {}
+    for key in ['firstScreen', 'rootReply', 'connected', 'settled', 'upToDate']:
+        values = [sample[key] for sample in samples if key in sample]
+        if values:
+            result[key] = {'observations': len(values), 'median': statistics.median(values), 'worst': max(values)}
+    return result
+
+
+# The existing private QA launch/timing driver above and real gateway fixture
+# below exercise an installed Release bundle in a fresh hosted login session.
+from aiohttp import web
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID
+
+import gateway_harness
+from gateway_harness import Harness, leaf_id, pem
+from test_portable_names import FakeNextcloud
+
+RESIDENT = b'Synthetic resident file for paired reconnect qualification.\n'
+SELECTED = b'Synthetic cloud-only file.\n'
+
+
+class QualificationCloud(FakeNextcloud):
+    def __init__(self):
+        super().__init__()
+        self.items.clear()
+        self.delay_audit = False
+        self.open_handoff_while_held = False
+        self.body = {'Resident/verified.txt': RESIDENT, 'Cloud/selected.txt': SELECTED}
+        for number in range(1, 25):
+            self.body[f'Audit-{number:02}/item.txt'] = f'Synthetic cloud object {number:02}\n'.encode()
+        for name in sorted(self.body):
+            self.store(name.rpartition('/')[0], True)
+            self.store(name, False)
+
+    def response(self, path):
+        original = super().response(path)
+        key = list(self.items).index(path) + 10 if path else 1
+        data = self.body.get(path)
+        extra = (f'<d:getcontentlength>{len(data)}</d:getcontentlength>' if data is not None
+                 else '<oc:size>1</oc:size>')
+        return original.replace('<oc:fileid>7</oc:fileid>',
+                                f'<oc:fileid>{key}</oc:fileid><oc:permissions>RGDNVWCK</oc:permissions>{extra}')
+
+    async def handle(self, request):
+        if request.path == '/status.php':
+            return web.json_response({'installed': True, 'maintenance': False, 'versionstring': '33.0.10'})
+        if request.path.startswith('/ocs/'):
+            return web.json_response({'ocs': {'meta': {'status': 'ok', 'statuscode': 200}, 'data': []}})
+        if '/anj-cloud/' not in request.path:
+            if request.path.endswith('/anj-cloud') and request.method == 'PROPFIND':
+                return web.Response(status=207, body=self.multistatus([self.response('')]))
+            return web.Response(status=404)
+        if request.method == 'PROPFIND' and '/Audit-' in request.path and self.delay_audit:
+            # Hold the audit until ordinary Open hands the working copy to the editor.
+            deadline = time.monotonic() + 55
+            handoff = TASK / 'open-handed-off'
+            if not handoff.exists():
+                while not handoff.exists() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.1)
+                if handoff.exists() and time.monotonic() < deadline:
+                    self.open_handoff_while_held = True
+            await asyncio.sleep(0.3)
+        if request.method == 'GET':
+            path = self.path(request.raw_path)
+            if path not in self.body:
+                return web.Response(status=404)
+            return web.Response(body=self.body[path], headers={'ETag': self.items[path]['etag']})
+        return await super().handle(request)
+
+
+def run(cloud):
+    for directory in (PROFILE, PARENT):
+        directory.mkdir(mode=0o700, exist_ok=True)
+    profile = 'anj-test-reconnect-' + secrets.token_hex(8)
+    origin = os.environ['ANJ_QA_ORIGIN']
+    settings({'profileId': profile, 'desktopShortcut': 'skipped', 'server': origin})
+    result = {
+        'fixture': {
+            'folders': len(cloud.body), 'files': len(cloud.body), 'fixture_bytes': sum(map(len, cloud.body.values())),
+            'loopback': True, 'gateway': 'repo gateway + edge, synthetic Nextcloud DAV',
+            'resident_expected_sha256': hashlib.sha256(RESIDENT).hexdigest(),
+            'selected_expected_sha256': hashlib.sha256(SELECTED).hexdigest(),
+            'disk_total_bytes': os.statvfs(TASK).f_blocks * os.statvfs(TASK).f_frsize,
+        },
+        'samples': [],
+    }
+
+    def write_result():
+        RESULT.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
+
+    def ui_test(name, timeout):
+        command = ['xcodebuild', 'test-without-building', '-project', str(TASK / 'MacReconnectQA.xcodeproj'),
+                   '-scheme', 'MacReconnectQA', '-destination', 'platform=macOS',
+                   '-derivedDataPath', str(TASK / 'derived'), '-parallel-testing-enabled', 'NO',
+                   '-only-testing:OpenTests/OpenTests/' + name]
+        subprocess.run(command, check=True, timeout=timeout)
+
+    try:
+        result['root_setup'] = launch('root-setup', False)
+        write_result()
+        checked(result['root_setup'])
+        ui_test('testNativePair', 100)
+        with sqlite3.connect(DATABASE) as db:
+            recording = dict(db.execute("SELECT key,value FROM settings WHERE key IN "
+                                        "('certificate','accountUid','accountOrigin','firstSync')"))
+        result['app_enrolled'] = bool(recording.get('certificate')) and recording.get('accountUid') == 'alice'
+        write_result()
+        if not result['app_enrolled'] or recording.get('accountOrigin') != origin:
+            raise RuntimeError('The installed app did not create its own gateway identity')
+        settings({'firstSync': 'done', 'retention': 'cloud'})
+        with sqlite3.connect(DATABASE) as db:
+            db.execute('INSERT OR REPLACE INTO entries(path,body) VALUES (?,?)',
+                       ('Resident', json.dumps({'path': 'Resident', 'kind': 'directory', 'override': 'local',
+                                               'expectedPresent': False, 'status': 'queued', 'size': 0})))
+        result['prime'] = launch('prime', True)
+        write_result()
+        checked(result['prime'])
+        result['prime_verified'] = fingerprint()
+        write_result()
+        if (result['prime_verified']['resident_sha256'] != result['fixture']['resident_expected_sha256']
+                or not result['prime_verified']['resident_verified']
+                or not result['prime_verified']['cloud_catalogued']
+                or result['prime_verified']['cloud_present']):
+            raise RuntimeError('Prime did not make a verified resident file and a cloud-only selection')
+        for number in range(1, 6):
+            time.sleep(0.5)
+            sample = launch(f'cold-{number}', True)
+            sample['state_after_exit'] = fingerprint()
+            result['samples'].append(sample)
+            write_result()
+            checked(sample)
+            if sample['state_after_exit'] != result['prime_verified']:
+                raise RuntimeError('The fixture changed during the matched launches')
+        result['summary_ms_from_dart_entry'] = summary(result['samples'])
+        result['summary_screen_window_poll_ms'] = {
+            'median': statistics.median(sample['window']['elapsed_ms_at_poll'] for sample in result['samples']),
+            'worst': max(sample['window']['elapsed_ms_at_poll'] for sample in result['samples']),
+        }
+        write_result()
+        with sqlite3.connect(DATABASE) as db:
+            db.execute("DELETE FROM settings WHERE key = 'davListingAnchorV1'")
+        cloud.delay_audit = True
+        ui_test('testOpenCloudOnlyFileDuringAudit', 155)
+        result['open_elapsed_micros'] = json.loads((TASK / 'ui-open.json').read_text())
+        result['open_handoff_while_webdav_held'] = cloud.open_handoff_while_held
+        with sqlite3.connect(DATABASE) as db:
+            operations = [json.loads(data) for data, in db.execute('SELECT body FROM operations')]
+        copy = next(op for op in operations if op.get('kind') == 'working' and op.get('path') == 'Cloud/selected.txt')
+        result['open_content_sha256'] = hashlib.sha256(Path(copy['staged']).read_bytes()).hexdigest()
+        result['resident_after_open_sha256'] = fingerprint()['resident_sha256']
+        write_result()
+        if (result['open_content_sha256'] != result['fixture']['selected_expected_sha256']
+                or result['resident_after_open_sha256'] != result['fixture']['resident_expected_sha256']):
+            raise RuntimeError('The Open working copy or existing resident file differs from fixture bytes')
+    finally:
+        statuses = {}
+        for purpose in ('device-key', 'invitation'):
+            check_args = ['-s', SERVICE, '-a', f'anj-cloud:{profile}:{purpose}', str(KEYCHAIN)]
+            subprocess.run([SECURITY, 'delete-generic-password', *check_args], capture_output=True)
+            statuses[purpose] = subprocess.run([SECURITY, 'find-generic-password', *check_args],
+                                                 capture_output=True).returncode == 44  # errSecItemNotFound
+        result['app_created_keychain_items_absent_after_cleanup'] = statuses
+        write_result()
+
+
+async def main():
+    cloud = QualificationCloud()
+    gateway_harness.HOST = '127.0.0.1'
+    gateway_harness.FakeNextcloud = lambda: cloud
+    harness = Harness(listener='tcp')
+    key = ec.generate_private_key(ec.SECP256R1())
+    server_leaf = harness.authority.leaf(key.public_key(), gateway_harness.HOST, usage=ExtendedKeyUsageOID.SERVER_AUTH,
+                                         san=[x509.IPAddress(ipaddress.ip_address(gateway_harness.HOST))])
+    harness.server_crt.write_text(pem(server_leaf))
+    harness.server_key.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                     serialization.NoEncryption()))
+    harness.server_key.chmod(0o600)
+    await harness.start()
+    try:
+        os.environ['ANJ_QA_ORIGIN'] = f'https://127.0.0.1:{harness.port}'
+        harness.gateway.origin = os.environ['ANJ_QA_ORIGIN']
+        registry = harness.gateway.registry
+
+        async def approve_fixture(pending):
+            row = registry.begin(pending['pairing_id'], pending['fingerprint'])
+            if not row.get('already_active'):
+                csr = x509.load_pem_x509_csr(row['csr'].encode())
+                leaf = harness.authority.leaf(csr.public_key(), row['device'])
+                registry.activate(row['id'], pending['fingerprint'], 'token-alice', '1', pem(leaf),
+                                  leaf.not_valid_after_utc.timestamp(), leaf_id(leaf))
+            return True
+
+        harness.gateway.approve_pinned = approve_fixture
+        invitation = registry.invite('alice', 'write', ca_pin=harness.gateway.ca_pin)
+        (TASK / 'synthetic-invitation').write_text(invitation['code'])
+        await asyncio.to_thread(run, cloud)
+    finally:
+        await harness.stop()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())

@@ -306,6 +306,8 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
     source.add_argument("--rc", type=int)
     release = commands.add_parser("release", help="publish a checked assembled release", allow_abbrev=False)
     release.add_argument("directory", type=Path)
+    signing = commands.add_parser("configure-signing", help="verify public tag signing settings", allow_abbrev=False)
+    signing.add_argument("--apply", action="store_true", help="create the approved public signing configuration")
     args = parser.parse_args(argv)
     publishing = args.command == "source"
     if publishing and args.rc is not None and (not args.tag or args.rc < 1):
@@ -314,6 +316,16 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
         profile = deployment_profile.load()
         if profile["placeholder"]:
             raise Refused("A real deployment profile is required to check household values.")
+        if args.command == "configure-signing":
+            if not (checkout / "tool/configure_signing.py").is_file():
+                raise Refused("Signing configuration is available in the private development checkout.")
+            from tool import configure_signing
+            if args.apply:
+                source_commit(checkout, None, True, publish_release.PUBLIC_REPOSITORY, None)
+                git(checkout, "ls-files", "--error-unmatch", "--", "tool/configure_signing.py",
+                    message="The running signing configuration tool must be tracked on development main.")
+            configure_signing.configure(profile, apply=args.apply)
+            return 0
         if args.command == "release":
             source_commit(checkout, None, True, publish_release.PUBLIC_REPOSITORY, None)
             git(checkout, "ls-files", "--error-unmatch", "--", "tool/publish_release.py", "tool/release_gate.py",

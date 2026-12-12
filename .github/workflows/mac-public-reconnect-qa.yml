@@ -1,0 +1,72 @@
+name: Installed macOS release QA
+
+on:
+  workflow_run:
+    workflows: ['Client tag builds']
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  native-reconnect:
+    if: >-
+      github.repository == 'jedbjorn/anj-cloud' &&
+      github.event.repository.private == false &&
+      github.event.workflow_run.head_repository.full_name == 'jedbjorn/anj-cloud' &&
+      github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.14'
+      - name: Fetch and verify the exact public release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/qa/public_mac_candidate.py
+      - name: Install the exact authenticated archive and verify its bundle seal
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          qa="$RUNNER_TEMP/anj-reconnect-qa"
+          manager="apps/client/tool/macos/anj-cloud-macos-install.sh"
+          sh "$manager" install "$QA_ARCHIVE" --sha256 "$QA_ARCHIVE_SHA256" \
+            --apps-dir "$qa/installed" --no-launch > "$qa/install.log" 2>&1
+          app="$qa/installed/AnJ Cloud.app"
+          codesign --verify --deep --strict "$app" 2> "$qa/codesign.log"
+          test "$(plutil -extract source_head raw -o - "$app/Contents/Resources/bundle-receipt.json")" = "$QA_SOURCE_HEAD"
+      - name: Verify five paired starts and Open during delayed audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          qa="$RUNNER_TEMP/anj-reconnect-qa"
+          qa_tools="$GITHUB_WORKSPACE/.github/qa"
+          python3 -m pip install --quiet -r services/access/requirements.txt > "$qa/python.log" 2>&1
+          swiftc "$qa_tools/window-check.swift" -o "$qa/window_check" > "$qa/swift.log" 2>&1
+          if ! ruby -rxcodeproj -e 'exit' 2>/dev/null; then
+            gem install --no-document xcodeproj -v 1.28.1 > "$qa/gem.log" 2>&1
+          fi
+          ruby "$qa_tools/make-ui-project.rb" "$qa" "$qa_tools/OpenTests.swift" > "$qa/project.log" 2>&1
+          xcodebuild build-for-testing -project "$qa/MacReconnectQA.xcodeproj" -scheme MacReconnectQA \
+            -destination 'platform=macOS' -derivedDataPath "$qa/derived" > "$qa/xcode.log" 2>&1
+          export PYTHONPATH="$GITHUB_WORKSPACE:$GITHUB_WORKSPACE/tests"
+          status=0
+          python3 "$qa_tools/mac_reconnect.py" "$qa" > "$qa/fixture.log" 2>&1 || status=$?
+          python3 "$qa_tools/mac_qa_summary.py" "$qa/guest-results.json" "$status"
+      - name: Remove the synthetic profile and native installation
+        if: always()
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP/anj-reconnect-qa"
+          test ! -e "$RUNNER_TEMP/anj-reconnect-qa"

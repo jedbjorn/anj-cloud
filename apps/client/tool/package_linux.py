@@ -73,16 +73,29 @@ def main():
                 member = tarfile.TarInfo(f"apps/client/{relative}")
                 member.size, member.mode, member.mtime = len(data), 0o644, 0
                 archive.addfile(member, io.BytesIO(data))
-        output = staging / "result"
-        output.mkdir()
-        run("docker", "run", "--rm", "--platform", "linux/amd64",
-            "--mount", f"type=bind,source={staging},target=/input,readonly",
-            "--mount", f"type=bind,source={output},target=/output",
-            "--mount", f"type=bind,source={sdk},target=/sdk-source,readonly",
-            image_id, "bash", "-c",
-            "tar -xOf /input/source.tar apps/client/tool/build_portable_linux.sh | bash")
+        output = build_bundle(staging, sdk, image_id)
         audit = inspect_bundle(output / "bundle")
         _package(destination, head, output, audit, image_id, version_code, version)
+
+
+def build_bundle(staging, sdk, image_id):
+    # Stream results back so the host owns everything it must inspect and clean up.
+    # A writable bind mount leaves root-owned directories with rootful Docker.
+    result = staging / "result.tar"
+    with result.open("wb") as stream:
+        subprocess.run(["docker", "run", "--rm", "--platform", "linux/amd64",
+                        "--mount", f"type=bind,source={staging},target=/input,readonly",
+                        "--mount", f"type=bind,source={sdk},target=/sdk-source,readonly",
+                        image_id, "bash", "-euo", "pipefail", "-c",
+                        "mkdir /output; "
+                        "tar -xOf /input/source.tar apps/client/tool/build_portable_linux.sh | bash >&2; "
+                        "tar -C /output -cf - ."],
+                       cwd=REPO, stdout=stream, check=True)
+    output = staging / "result"
+    output.mkdir()
+    with tarfile.open(result, "r:") as archive:
+        archive.extractall(output, filter="data")
+    return output
 
 
 def release_version(head):
