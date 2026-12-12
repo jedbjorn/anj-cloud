@@ -70,6 +70,12 @@ public static class W {
 '@
 function Window { [W]::FindWindow('FLUTTER_RUNNER_WIN32_WINDOW', 'AnJ Cloud') }
 function Procs { @(Get-Process anj_cloud -ErrorAction SilentlyContinue) }
+function Trace([string]$event) {
+  Get-ChildItem (Join-Path $Profile 'windows-lifecycle') -Filter '*.jsonl' -ErrorAction SilentlyContinue |
+    Get-Content -ErrorAction SilentlyContinue | ForEach-Object {
+      try { $_ | ConvertFrom-Json -ErrorAction Stop } catch { }
+    } | Where-Object { $_.event -eq $event }
+}
 $n = 0
 function Launch([string]$extra = '') {
   $script:n++
@@ -119,7 +125,7 @@ try {
   Start-Sleep 3
   Check 'first launch shows the window' $up
   Check 'one process' ((Procs).Count -eq 1) "$((Procs).Count)"
-  Check 'tray icon added' ((Get-Content $log1 -Raw) -match 'tray icon added') (Get-Content $log1 -Raw)
+  Check 'tray icon added' ([bool](Trace 'tray_add_ok'))
   Hold 'first window'
 
   # Close hides to the tray; the process keeps running.
@@ -160,10 +166,16 @@ try {
   $shownAgain = Wait-Until { [W]::IsWindowVisible((Window)) } 10
   Check 'a cancelled shutdown changes nothing (Close and Open still work)' ($hiddenAgain -and $shownAgain -and (Procs).Count -eq 1)
 
-  # Explorer restart: the icon comes back (TaskbarCreated).
+  # While hidden, Explorer's restart restores the window and recovers the icon.
+  [W]::PostMessage((Window), 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+  Check 'hidden before Explorer restarts' (Wait-Until { -not [W]::IsWindowVisible((Window)) } 10)
+  $firstPid = (Procs)[0].Id
+  $addCount = @(Trace 'tray_add_ok').Count
   Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq 1 } | Stop-Process -Force
-  $readded = Wait-Until { (Get-Content $log1 -Raw) -match 're-added after Explorer restart' } 40
+  $readded = Wait-Until { @(Trace 'tray_add_ok').Count -gt $addCount } 40
   Check 'tray icon re-added after an Explorer restart' $readded
+  Check 'tray loss restores the original window' ([W]::IsWindowVisible((Window)) -and
+    (Procs).Count -eq 1 -and (Procs)[0].Id -eq $firstPid -and [bool](Trace 'show_tray_lost'))
   Restore-Explorer
   Hold 'after explorer restart'
 
@@ -190,8 +202,8 @@ try {
   [W]::SendMessageTimeout((Window), 0x0016, [IntPtr]1, [IntPtr]1, 2, 20000, [ref]$r) | Out-Null       # WM_ENDSESSION TRUE
   $ms = [int]((Get-Date) - $t0).TotalMilliseconds
   $exited = Wait-Until { (Procs).Count -eq 0 } 15
-  $text = Get-Content $log3 -Raw
-  Check 'session end stops sync before returning' ($text -match 'session end: sync stopped') "$ms ms"
+  Check 'session end stops sync before returning' ([bool](Trace 'session_quit_returned') -and @(Trace 'checkpoint_clean').Count -eq 2) "$ms ms"
+  Check 'both controlled exits wrote a clean end' (@(Trace 'clean_end').Count -eq 2)
   Check 'after session end the client exits by itself' $exited
   $free = $true
   try { [IO.File]::Open((Join-Path $Profile '.instance.lock'), 'Open', 'ReadWrite', 'None').Close() } catch { $free = $false }

@@ -4,7 +4,8 @@
 # commit). No signing identity: the build is ad-hoc signed (decision #117 (3),
 # #124); only Release builds are handed out (ARCHITECTURE.md, macOS).
 #
-#   package_release.sh <out dir> [--skip-build] [--version-code <n> --version <v>]
+#   package_release.sh <out dir> [--skip-build] [--version-code <n> --version <v>] [--git-source]
+# --git-source is for the public tag job, which builds in its Git checkout.
 #
 # With --version-code and --version (spec #40 R2; tool/macos/release_macos.sh
 # computes them on the VM host as package_linux.py does: committed release-version.json and
@@ -31,20 +32,37 @@
 # Exit 0 only when every step passes.
 set -u
 cd "${0:A:h}/../.."
-out=${1:?usage: package_release.sh <out dir> [--skip-build] [--version-code <n> --version <v>]}
+out=${1:?usage: package_release.sh <out dir> [options]}
 shift
-skip=0 version_code= release_version=
+skip=0 git_source=0 version_code= release_version=
 while (( $# )); do
   case $1 in
     --skip-build) skip=1; shift ;;
     --version-code) version_code=${2:?}; shift 2 ;;
     --version) release_version=${2:?}; shift 2 ;;
-    *) echo "usage: package_release.sh <out dir> [--skip-build] [--version-code <n> --version <v>]" >&2; exit 64 ;;
+    --git-source) git_source=1; shift ;;
+    *) echo "usage: package_release.sh <out dir> [--skip-build] [--version-code <n> --version <v>] [--git-source]" >&2; exit 64 ;;
   esac
 done
 if [[ -n $version_code$release_version ]]; then
   [[ $version_code == <1-2100000000> && $release_version =~ '^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}$' ]] ||
     { echo "FAIL  --version-code and --version must both be given and valid"; exit 64; }
+fi
+if (( git_source )); then
+  commit=$(git rev-parse --verify HEAD) || exit 1
+  changes=$(git status --porcelain) || exit 1
+  [[ -z $changes && -n $version_code && $skip == 0 && ! -e anj-defines.env ]] ||
+    { echo "FAIL  the public tag build needs a clean checkout, a release version and generic pairing defaults"; exit 1; }
+  dirty=0
+else
+  source_line=$(head -1 .anj-source 2>/dev/null || echo unknown)
+  commit=$(printf '%s' "$source_line" | sed -n 's/^commit \([0-9a-f]\{40\}\),.*/\1/p')
+  dirty=$(printf '%s' "$source_line" | sed -n 's/^commit [0-9a-f]*, \([0-9]*\) uncommitted.*/\1/p')
+  [[ -n $commit ]] || { echo "FAIL  no source commit (send with tool/macos/mac_test.sh)"; exit 1; }
+fi
+if [[ -n $version_code && $dirty != 0 ]]; then
+  echo "FAIL  an in-app-updatable release needs a clean source"
+  exit 1
 fi
 mkdir -p "$out"; out=${out:A}
 export FLUTTER_SUPPRESS_ANALYTICS=true DART_SUPPRESS_ANALYTICS=true
@@ -53,23 +71,23 @@ q() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
 seconds=null
 if (( ! skip )); then
-  flutter --suppress-analytics pub get > "$out/pub-get.log" 2>&1 || { echo "FAIL  flutter pub get"; tail -20 "$out/pub-get.log"; exit 1; }
+  lock=() pub=()
+  if (( git_source )); then
+    lock=(--enforce-lockfile)
+    pub=(--no-pub)
+  fi
+  flutter --suppress-analytics pub get $lock > "$out/pub-get.log" 2>&1 || { echo "FAIL  flutter pub get"; tail -20 "$out/pub-get.log"; exit 1; }
   start=$SECONDS
   number=(); [[ -n $version_code ]] && number=(--build-number "$version_code")
   # anj-defines.env (the deployment profile's origin) is sent by mac_test.sh when the profile is real.
   defines=(); [[ -f anj-defines.env ]] && defines=(--dart-define-from-file=anj-defines.env)
-  if ! flutter --suppress-analytics build macos --release $number $defines > "$out/build-release.log" 2>&1; then
+  if ! flutter --suppress-analytics build macos --release $pub $number $defines > "$out/build-release.log" 2>&1; then
     echo "FAIL  flutter build macos --release after $((SECONDS - start)) s"; tail -30 "$out/build-release.log"; exit 1
   fi
   seconds=$((SECONDS - start))
   echo "pass  flutter build macos --release in ${seconds} s"
 fi
-source_line=$(head -1 .anj-source 2>/dev/null || echo unknown)
-commit=$(printf '%s' "$source_line" | sed -n 's/^commit \([0-9a-f]\{40\}\),.*/\1/p')
-dirty=$(printf '%s' "$source_line" | sed -n 's/^commit [0-9a-f]*, \([0-9]*\) uncommitted.*/\1/p')
-[[ -n $commit ]] || { echo "FAIL  no source commit (send with tool/macos/mac_test.sh)"; exit 1; }
 if [[ -n $version_code ]]; then
-  [[ $dirty == 0 ]] || { echo "FAIL  an in-app-updatable release needs a clean source ($dirty uncommitted files)"; exit 1; }
   printf '{"platform": "macOS arm64", "target": "macos-arm64", "version": "%s", "version_code": %s, "source_head": "%s"}\n' \
     "$release_version" "$version_code" "$commit" > "$app/Contents/Resources/bundle-receipt.json"
   if ! codesign --force --sign - --options runtime --entitlements macos/Runner/Release.entitlements "$app" \
@@ -78,7 +96,8 @@ if [[ -n $version_code ]]; then
   fi
   echo "pass  receipt stamped: version $release_version, version_code $version_code"
 fi
-if ! sh tool/macos/verify_bundle.sh "$app" release > "$out/bundle-release.log" 2>&1; then
+verify_args=(); (( git_source )) && verify_args=(--public-release)
+if ! sh tool/macos/verify_bundle.sh "$app" release $verify_args > "$out/bundle-release.log" 2>&1; then
   echo "FAIL  bundle checks (release)"; grep FAIL "$out/bundle-release.log"; exit 1
 fi
 echo "pass  bundle checks (release)"

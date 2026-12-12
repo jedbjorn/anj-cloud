@@ -108,6 +108,7 @@ class DesktopUpdater extends ChangeNotifier {
     required this.loadKey,
     required this.quit,
     required this.blocker,
+    this.recordLifecycle,
     this.busySignal,
     this.checkEvery = const Duration(hours: 6),
   });
@@ -123,6 +124,8 @@ class DesktopUpdater extends ChangeNotifier {
 
   /// Quits the app cleanly (the lifecycle's Quit).
   final Future<void> Function() quit;
+  final void Function(String)? recordLifecycle;
+  int _waitingAttempt = 0;
 
   /// Why an install must wait; null when it may start (see
   /// [controllerUpdateBlocker]).
@@ -452,27 +455,34 @@ class DesktopUpdater extends ChangeNotifier {
   Future<void> updateNow() async {
     final release = offered;
     if (phase != DesktopUpdatePhase.ready || release == null) return;
+    final attempt = ++_waitingAttempt;
     phase = DesktopUpdatePhase.waiting;
+    recordLifecycle?.call('update_accepted');
     notifyListeners();
     await _idle();
-    if (phase != DesktopUpdatePhase.waiting) return; // cancelled meanwhile
+    if (phase != DesktopUpdatePhase.waiting || attempt != _waitingAttempt) {
+      return;
+    }
     phase = DesktopUpdatePhase.installing;
     notifyListeners();
     try {
       await port.handOver(_archive(release), _manifestFile(release), _result);
     } on SelfUpdateFailure catch (error) {
+      recordLifecycle?.call('update_handoff_failed');
       problem = installFailed;
       detail = error.message;
       phase = DesktopUpdatePhase.ready;
       notifyListeners();
       return;
     }
+    recordLifecycle?.call('update_handoff');
     await quit();
   }
 
   /// Back from waiting to the offer.
   void cancelWaiting() {
     if (phase != DesktopUpdatePhase.waiting) return;
+    recordLifecycle?.call('update_cancelled');
     phase = DesktopUpdatePhase.ready;
     notifyListeners();
   }

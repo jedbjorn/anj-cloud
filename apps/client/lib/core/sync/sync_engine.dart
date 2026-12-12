@@ -293,6 +293,7 @@ class SyncEngine {
 
   /// Metrics of the most recent pass (test seam and opt-in output).
   PassMetrics? lastPass;
+  void Function(int? micros, int? bytes)? localVerification;
   int _visited = 0;
 
   /// Candidate paths reconciled so far in the running pass (test seam).
@@ -5171,6 +5172,8 @@ class SyncEngine {
     try {
       folderWarning = folders.recover();
       final scanning = Stopwatch()..start();
+      final bytesBefore = tree.native.meter.bytes;
+      localVerification?.call(null, null);
       try {
         rawLocal = await _localSnapshot();
       } catch (_) {
@@ -5179,6 +5182,10 @@ class SyncEngine {
       } finally {
         final measured = scanning.elapsed;
         lastLocalScan = debugLocalScanDuration?.call(measured) ?? measured;
+        localVerification?.call(
+          measured.inMicroseconds,
+          tree.native.meter.bytes - bytesBefore,
+        );
       }
       if (stopRequested) return 0;
       // Before anything reads the scan: a top folder that is gone or
@@ -5341,10 +5348,7 @@ class SyncEngine {
       if (entry.kind != item.kind) {
         if (entry.etag == null) {
           // Never synchronized: simply the new item.
-          manifest.entries[item.path] = entry = _firstRow(
-            item.path,
-            item.kind,
-          );
+          manifest.entries[item.path] = entry = _firstRow(item.path, item.kind);
         } else {
           // The local item type changed (spec #62): the cloud item keeps
           // the name and comes back; the local item becomes a conflict copy
@@ -6339,10 +6343,7 @@ class SyncEngine {
             // unsent upload's snapshot) is never installed or sent, so it
             // goes now (spec #62: nothing accumulates on a live row).
             if (pendingUpload != null) finish(pendingUpload);
-            cleanup.discard([
-              tree.durablePath(copy),
-              ?pendingUpload?.staged,
-            ]);
+            cleanup.discard([tree.durablePath(copy), ?pendingUpload?.staged]);
           } else {
             // Edited on both sides (spec #62, decision #211): the cloud
             // version keeps the name, and this device's version goes beside
@@ -8038,6 +8039,7 @@ class SyncEngine {
   Future<String> openFile(
     String path, {
     bool providerTracked = false,
+    bool verifyPresent = false,
     bool requireWritable = false,
     Future<RemoteItem> Function(String path, String etag)? checkRemote,
     void Function()? checkTransferPolicy,
@@ -8051,32 +8053,44 @@ class SyncEngine {
     }
     final etag = entry.etag;
     bool? remoteViewOnly;
-    if (!entry.expectedPresent) {
-      if (checkRemote != null) {
-        if (etag == null) {
-          throw const CloudFailure('No remote version is available.');
-        }
-        checkTransferPolicy?.call();
-        final current = await checkRemote(path, etag);
-        checkTransferPolicy?.call();
-        if (entry.fileId != null &&
-            current.fileId != null &&
-            entry.fileId != current.fileId) {
-          throw const CloudFailure(
-            'This file was replaced on the server. Try again after the library refreshes.',
-          );
-        }
-        final permissions = current.permissions;
-        remoteViewOnly =
-            (mountOf(path) != null || permissions?.contains('S') == true) &&
-            (permissions == null ||
-                permissionsViewOnly(permissions, directory: false));
-        if (requireWritable && remoteViewOnly) {
-          throw const CloudFailure(
-            'This file is shared with you as View only.',
-          );
-        }
+    Future<void> checkVersion() async {
+      if (etag == null) {
+        throw const CloudFailure('No remote version is available.');
       }
+      checkTransferPolicy?.call();
+      final current = await checkRemote!(path, etag);
+      checkTransferPolicy?.call();
+      if ((entry.fileId != null &&
+              current.fileId != null &&
+              entry.fileId != current.fileId) ||
+          (verifyPresent && (entry.fileId == null || current.fileId == null))) {
+        throw const CloudFailure(
+          'This file identity could not be verified. Try again after the library refreshes.',
+          status: 412,
+        );
+      }
+      final permissions = current.permissions;
+      if (verifyPresent &&
+          (permissions == null || !permissions.contains('G'))) {
+        throw const CloudFailure(
+          'Read access to this file could not be verified.',
+          status: 403,
+        );
+      }
+      remoteViewOnly =
+          (mountOf(path) != null || permissions?.contains('S') == true) &&
+          (permissions == null ||
+              permissionsViewOnly(permissions, directory: false));
+      if (requireWritable && remoteViewOnly == true) {
+        throw const CloudFailure('This file is shared with you as View only.');
+      }
+    }
+
+    if (checkRemote != null &&
+        (!entry.expectedPresent || (verifyPresent && etag != null))) {
+      await checkVersion();
+    }
+    if (!entry.expectedPresent) {
       final reuse = reusableWorkingCopy(path);
       if (reuse != null) {
         if (remoteViewOnly != null) {
@@ -8105,6 +8119,9 @@ class SyncEngine {
           outcome = ReleaseOutcome.busy;
         }
         if (outcome == ReleaseOutcome.released) {
+          if (remoteViewOnly != null) {
+            reuse.data['foregroundViewOnly'] = remoteViewOnly;
+          }
           workingCopyOpened(reuse, providerTracked: providerTracked);
           return reuse.staged!;
         }
@@ -8117,6 +8134,9 @@ class SyncEngine {
         await (downloadSelected ?? cloud.download)(path, copy, etag: etag);
         hash = await fileHash(copy, 'open');
         checkTransferPolicy?.call();
+        // A conditional GET binds the version. Recheck identity and rights
+        // before exposing a newly downloaded desktop copy.
+        if (verifyPresent && checkRemote != null) await checkVersion();
       } catch (_) {
         if (checkRemote != null) {
           // This new artifact was never handed to an editor. Release it
@@ -8479,9 +8499,12 @@ class SyncEngine {
       remote: there?.split('|').take(2).join('|'),
     );
     for (final op in manifest.operationsAt(path).toList()) {
-      if (const {'upload', 'working', 'finish-editing', 'evict'}.contains(
-        op.kind,
-      )) {
+      if (const {
+        'upload',
+        'working',
+        'finish-editing',
+        'evict',
+      }.contains(op.kind)) {
         manifest.operations.remove(op.id);
       }
     }

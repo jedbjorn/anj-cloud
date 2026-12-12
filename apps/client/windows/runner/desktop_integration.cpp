@@ -6,6 +6,7 @@
 #include <sddl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <thread>
 
@@ -18,6 +19,26 @@ constexpr UINT kActivateMessage = WM_APP + 2;
 constexpr UINT kExitMessage = WM_APP + 3;
 constexpr UINT kTrayId = 1;
 constexpr UINT kCommandStatus = 1000;
+constexpr UINT_PTR kTrayTimer = 0x414E4A;
+constexpr UINT kHiddenProbeMs = 3000;
+constexpr UINT kVisibleMaintenanceMs = 60000;
+constexpr UINT kInitialRetryMs = 250;
+constexpr UINT kMaxRetryMs = 8000;
+
+// Only these Dart lifecycle transitions may cross into the local trace.
+const char* DartTraceEvent(const flutter::EncodableValue* value) {
+  const auto* name = value ? std::get_if<std::string>(value) : nullptr;
+  if (!name) return nullptr;
+  for (const char* event : {"close_prompt", "close_cancelled", "close_no_handler",
+                            "close_prompt_failed", "close_consented", "quit_close",
+                            "quit_menu", "quit_tray", "quit_signal", "quit_session",
+                            "quit_update", "checkpoint_clean", "checkpoint_incomplete",
+                            "update_accepted", "update_cancelled", "update_handoff",
+                            "update_handoff_failed"}) {
+    if (*name == event) return event;
+  }
+  return nullptr;
+}
 
 std::wstring Wide(const std::string& text) {
   if (text.empty()) return std::wstring();
@@ -110,7 +131,7 @@ bool SameUser(HANDLE pipe) {
 // A second launch: asks the running instance to show its window.
 bool ActivateExisting(const std::string& profile) {
   std::wstring name = ActivationPipeName(profile);
-  if (name.empty() || !WaitNamedPipeW(name.c_str(), 3000)) return false;
+  if (name.empty() || !WaitNamedPipeW(name.c_str(), 250)) return false;
   HANDLE pipe = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
                             SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
   if (pipe == INVALID_HANDLE_VALUE) return false;
@@ -198,8 +219,9 @@ bool HasArgument(const std::vector<std::string>& arguments, const char* name) {
   return false;
 }
 
-DesktopIntegration::DesktopIntegration(flutter::FlutterEngine* engine, HWND window)
-    : window_(window) {
+DesktopIntegration::DesktopIntegration(flutter::FlutterEngine* engine, HWND window,
+                                       bool background, LifecycleTrace& trace)
+    : window_(window), trace_(trace), background_(background) {
   const auto& codec = flutter::StandardMethodCodec::GetInstance();
   window_channel_ = std::make_unique<Channel>(engine->messenger(), "cloud.anj/window", &codec);
   tray_channel_ = std::make_unique<Channel>(engine->messenger(), "cloud.anj/tray", &codec);
@@ -216,15 +238,19 @@ DesktopIntegration::DesktopIntegration(flutter::FlutterEngine* engine, HWND wind
 }
 
 DesktopIntegration::~DesktopIntegration() {
-  RemoveTrayIcon();
+  StopTray();
   if (icon_) DestroyIcon(icon_);
   window_channel_->SetMethodCallHandler(nullptr);
   tray_channel_->SetMethodCallHandler(nullptr);
 }
 
 void DesktopIntegration::ShowWindowForeground() {
+  const bool was_hidden = !IsWindowVisible(window_);
+  background_ = false;
+  hidden_for_tray_ = false;
   ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(window_);
+  if (was_hidden) trace_.Record("window_shown", window_);
 }
 
 void DesktopIntegration::HandleWindowCall(
@@ -232,10 +258,37 @@ void DesktopIntegration::HandleWindowCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const std::string& method = call.method_name();
   if (method == "show") {
-    ShowWindowForeground();
+    if (!exit_requested_ && !ending_session_) ShowWindowForeground();
     result->Success();
   } else if (method == "hide") {
-    ShowWindow(window_, SW_HIDE);
+    // These run together on the window thread: a successful NIM_MODIFY
+    // confirms Explorer still recognizes this icon just before we hide.
+    bool hidden = false;
+    if (tray_added_ && !exit_requested_ && !ending_session_) {
+      if (!ModifyTrayIcon()) {
+        TrayIconLost();
+      } else if (SetTimer(window_, kTrayTimer, kHiddenProbeMs, nullptr)) {
+        ShowWindow(window_, SW_HIDE);
+        hidden_for_tray_ = hidden = true;
+        trace_.Record("hide_close", window_);
+      }
+    }
+    result->Success(flutter::EncodableValue(hidden));
+  } else if (method == "exit") {
+    exit_requested_ = true;
+    trace_.AuthorizeEnd();
+    if (!ending_session_) PostMessageW(window_, kExitMessage, 0, 0);
+    result->Success();
+  } else if (method == "startTrace") {
+    if (const auto* profile = StringArgument(call.arguments(), "profile")) {
+      trace_.Start(Wide(*profile), window_);
+    }
+    result->Success();
+  } else if (method == "trace") {
+    if (const char* event = DartTraceEvent(call.arguments())) {
+      if (strcmp(event, "checkpoint_clean") == 0) trace_.CheckpointComplete();
+      trace_.Record(event, window_);
+    }
     result->Success();
   } else if (method == "activateExisting") {
     const std::string* profile = StringArgument(call.arguments(), "profile");
@@ -258,22 +311,77 @@ bool DesktopIntegration::AddTrayIcon() {
   data.uCallbackMessage = kTrayMessage;
   data.hIcon = icon_;
   wcsncpy_s(data.szTip, tooltip_.c_str(), _TRUNCATE);
-  // An icon left by a crashed earlier run of this window is replaced.
+  // Use one stable (window, id) registration even after an uncertain failure.
   Shell_NotifyIconW(NIM_DELETE, &data);
   if (!Shell_NotifyIconW(NIM_ADD, &data)) return false;
   data.uVersion = NOTIFYICON_VERSION_4;
-  Shell_NotifyIconW(NIM_SETVERSION, &data);
-  return true;
+  if (Shell_NotifyIconW(NIM_SETVERSION, &data)) return true;
+  Shell_NotifyIconW(NIM_DELETE, &data);
+  return false;
 }
 
-void DesktopIntegration::RemoveTrayIcon() {
-  if (!tray_added_) return;
+bool DesktopIntegration::ModifyTrayIcon() {
+  NOTIFYICONDATAW data = {};
+  data.cbSize = sizeof(data);
+  data.hWnd = window_;
+  data.uID = kTrayId;
+  data.uFlags = NIF_TIP | NIF_SHOWTIP;
+  wcsncpy_s(data.szTip, tooltip_.c_str(), _TRUNCATE);
+  return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+}
+
+void DesktopIntegration::SetTrayAvailable(bool available) {
+  if (tray_added_ == available) return;
+  tray_added_ = available;
+  if (!available && hidden_for_tray_) {
+    hidden_for_tray_ = false;
+    background_ = false;
+    ShowWindow(window_, SW_SHOWNOACTIVATE);
+    trace_.Record("show_tray_lost", window_);
+  }
+  SendTrayEvent("hostChanged", available, true);
+}
+
+bool DesktopIntegration::RegisterTrayIcon() {
+  const bool added = AddTrayIcon();
+  trace_.Record(added ? "tray_add_ok" : "tray_add_failed", window_);
+  if (added) {
+    hidden_for_tray_ = background_ && !IsWindowVisible(window_);
+    retry_delay_ = kInitialRetryMs;
+    SetTimer(window_, kTrayTimer,
+             hidden_for_tray_ ? kHiddenProbeMs : kVisibleMaintenanceMs, nullptr);
+    SetTrayAvailable(true);
+  } else {
+    ScheduleRetry();
+  }
+  return added;
+}
+
+void DesktopIntegration::TrayIconLost() {
+  trace_.Record("tray_modify_failed", window_);
+  SetTrayAvailable(false);
+  ScheduleRetry();
+}
+
+void DesktopIntegration::ScheduleRetry() {
+  if (!tray_wanted_) return;
+  if (SetTimer(window_, kTrayTimer, retry_delay_, nullptr)) {
+    trace_.Record("tray_retry", window_, retry_delay_);
+    retry_delay_ = std::min(retry_delay_ * 2, kMaxRetryMs);
+  }
+}
+
+void DesktopIntegration::StopTray() {
+  KillTimer(window_, kTrayTimer);
+  if (!tray_wanted_) return;
+  tray_wanted_ = false;
+  tray_added_ = false;
+  hidden_for_tray_ = false;
   NOTIFYICONDATAW data = {};
   data.cbSize = sizeof(data);
   data.hWnd = window_;
   data.uID = kTrayId;
   Shell_NotifyIconW(NIM_DELETE, &data);
-  tray_added_ = false;
 }
 
 void DesktopIntegration::HandleTrayCall(
@@ -281,31 +389,20 @@ void DesktopIntegration::HandleTrayCall(
     std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
   const std::string& method = call.method_name();
   if (method == "start") {
-    if (const std::string* tip = StringArgument(call.arguments(), "tooltip")) tooltip_ = Wide(*tip);
+    if (const auto* tip = StringArgument(call.arguments(), "tooltip")) tooltip_ = Wide(*tip);
     tray_wanted_ = true;
-    tray_added_ = AddTrayIcon();
-    fwprintf(stderr, L"anj-cloud: tray icon %s\n", tray_added_ ? L"added" : L"not added yet");
-    fflush(stderr);
+    if (!tray_added_) RegisterTrayIcon();
     result->Success(flutter::EncodableValue(tray_added_));
   } else if (method == "setState") {
-    if (const std::string* status = StringArgument(call.arguments(), "status")) {
+    if (const auto* status = StringArgument(call.arguments(), "status")) {
       status_ = Wide(*status);
       tooltip_ = status_;
     }
     paused_ = BoolArgument(call.arguments(), "paused");
-    if (tray_added_) {
-      NOTIFYICONDATAW data = {};
-      data.cbSize = sizeof(data);
-      data.hWnd = window_;
-      data.uID = kTrayId;
-      data.uFlags = NIF_TIP | NIF_SHOWTIP;
-      wcsncpy_s(data.szTip, tooltip_.c_str(), _TRUNCATE);
-      Shell_NotifyIconW(NIM_MODIFY, &data);
-    }
+    if (tray_added_ && !ModifyTrayIcon()) TrayIconLost();
     result->Success();
   } else if (method == "close") {
-    tray_wanted_ = false;
-    RemoveTrayIcon();
+    StopTray();
     result->Success();
   } else {
     result->NotImplemented();
@@ -331,82 +428,118 @@ void DesktopIntegration::ShowTrayMenu() {
   GetCursorPos(&point);
   // Documented requirement for a notification-area menu to close properly.
   SetForegroundWindow(window_);
+  menu_open_ = true;
   UINT command = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, point.x,
                                   point.y, window_, nullptr);
+  menu_open_ = false;
   PostMessageW(window_, WM_NULL, 0, 0);
   DestroyMenu(menu);
-  if (command) PostMessageW(window_, WM_COMMAND, command, 0);
+  if (exit_requested_) {
+    PostMessageW(window_, kExitMessage, 0, 0);
+  } else if (command) {
+    PostMessageW(window_, WM_COMMAND, command, 0);
+  }
 }
 
 // Logoff or shutdown: Dart stops sync and closes the tray before this
 // returns, because Windows ends the process right after WM_ENDSESSION. The
 // lock file handle is closed by the kernel with the process. Windows shows
 // the block reason while this waits (at most 15 s).
-void DesktopIntegration::EndSession() {
+bool DesktopIntegration::EndSession() {
   ShutdownBlockReasonCreate(window_, L"AnJ Cloud is stopping sync");
-  auto done = std::make_shared<bool>(false);
+  struct Reply {
+    bool ready = false;
+    bool completed = false;
+  };
+  auto reply = std::make_shared<Reply>();
   window_channel_->InvokeMethod(
       "endSession", nullptr,
       std::make_unique<flutter::MethodResultFunctions<flutter::EncodableValue>>(
-          [done](const flutter::EncodableValue*) { *done = true; },
-          [done](const std::string&, const std::string&, const flutter::EncodableValue*) {
-            *done = true;
+          [reply](const flutter::EncodableValue* value) {
+            const auto* completed = value ? std::get_if<bool>(value) : nullptr;
+            reply->completed = completed && *completed;
+            reply->ready = true;
           },
-          [done]() { *done = true; }));
-  ULONGLONG deadline = GetTickCount64() + 15000;
-  while (!*done && GetTickCount64() < deadline) {
+          [reply](const std::string&, const std::string&, const flutter::EncodableValue*) {
+            reply->ready = true;
+          },
+          [reply]() { reply->ready = true; }));
+  const ULONGLONG deadline = GetTickCount64() + 15000;
+  while (!reply->ready && GetTickCount64() < deadline) {
     MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
     MSG message;
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+    while (!reply->ready && GetTickCount64() < deadline &&
+           PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
       if (message.message == WM_QUIT) {
         PostQuitMessage(static_cast<int>(message.wParam));
-        *done = true;
+        reply->ready = true;
         break;
       }
       TranslateMessage(&message);
       DispatchMessageW(&message);
     }
   }
-  fwprintf(stderr, L"anj-cloud: session end: sync %s\n", *done ? L"stopped" : L"stop timed out");
-  fflush(stderr);
-  RemoveTrayIcon();
+  trace_.Record(reply->completed ? "session_quit_returned" : "session_incomplete", window_);
+  StopTray();
   ShutdownBlockReasonDestroy(window_);
+  return reply->completed;
 }
 
 std::optional<LRESULT> DesktopIntegration::HandleMessage(HWND, UINT message, WPARAM wparam,
                                                          LPARAM lparam) {
   if (taskbar_created_ && message == taskbar_created_) {
-    // Explorer restarted: the notification area is new and empty.
-    tray_added_ = false;
+    trace_.Record("explorer_recreated", window_);
     if (tray_wanted_) {
-      tray_added_ = AddTrayIcon();
-      fwprintf(stderr, L"anj-cloud: tray %s after Explorer restart\n",
-               tray_added_ ? L"re-added" : L"unavailable");
-      fflush(stderr);
-      SendTrayEvent("hostChanged", tray_added_, true);
+      SetTrayAvailable(false);
+      retry_delay_ = kInitialRetryMs;
+      RegisterTrayIcon();
     }
     return 0;
   }
   switch (message) {
+    case WM_TIMER:
+      if (wparam != kTrayTimer) break;
+      trace_.Maintain();
+      if (!tray_wanted_) return 0;
+      if (!tray_added_) {
+        RegisterTrayIcon();
+      } else if (hidden_for_tray_ && !ModifyTrayIcon()) {
+        TrayIconLost();
+      } else if (!hidden_for_tray_) {
+        SetTimer(window_, kTrayTimer, kVisibleMaintenanceMs, nullptr);
+      }
+      return 0;
+    case WM_CLOSE:
+      trace_.Record("window_close", window_);
+      if (!exit_requested_ && !ending_session_) {
+        window_channel_->InvokeMethod("closeRequested", nullptr);
+      }
+      return 0;
     case kTrayMessage:
+      if (!tray_added_ || HIWORD(lparam) != kTrayId) return 0;
       switch (LOWORD(lparam)) {
         case WM_CONTEXTMENU:
-        case WM_RBUTTONUP:
           ShowTrayMenu();
           break;
         case NIN_SELECT:
         case NIN_KEYSELECT:
         case WM_LBUTTONDBLCLK:
+          trace_.Record("tray_open", window_);
           SendTrayEvent("open");
           break;
       }
       return 0;
     case kActivateMessage:
-      window_channel_->InvokeMethod("activate", nullptr);
+      trace_.Record("second_launch", window_);
+      if (!exit_requested_ && !ending_session_) {
+        ShowWindowForeground();
+        window_channel_->InvokeMethod("activate", nullptr);
+      }
       return 0;
     case WM_COMMAND:
       switch (LOWORD(wparam)) {
         case kCommandOpen:
+          trace_.Record("tray_open", window_);
           SendTrayEvent("open");
           return 0;
         case kCommandTogglePause:
@@ -418,22 +551,27 @@ std::optional<LRESULT> DesktopIntegration::HandleMessage(HWND, UINT message, WPA
       }
       break;
     case WM_QUERYENDSESSION:
-      // Nothing stops here: another application may still veto the end.
+      // A shutdown query can still be cancelled. Keep sync running.
+      trace_.Record("session_query", window_, static_cast<DWORD>(lparam));
       return TRUE;
     case WM_ENDSESSION:
-      // FALSE: the shutdown or logoff was cancelled after the query; the
-      // client simply carries on (nothing was stopped).
-      if (wparam) {
-        EndSession();
-        // Logoff and shutdown end the process after this returns, but
-        // Restart Manager (ENDSESSION_CLOSEAPP) and a shutdown cancelled at
-        // the blocking screen do not: the client, with sync stopped, ends
-        // itself, and the kernel releases the profile lock.
+      trace_.Record(wparam ? "session_confirmed" : "session_cancelled", window_,
+                    static_cast<DWORD>(lparam));
+      if (wparam && !ending_session_) {
+        ending_session_ = true;
+        if (exit_requested_ || EndSession()) trace_.AuthorizeEnd();
+        ending_session_ = false;
+        exit_requested_ = true;
+        // Restart Manager also sends WM_ENDSESSION, but doesn't kill the app.
         PostMessageW(window_, kExitMessage, 0, 0);
       }
       return 0;
     case kExitMessage:
-      DestroyWindow(window_);
+      if (menu_open_) {
+        EndMenu();
+      } else if (!ending_session_) {
+        DestroyWindow(window_);
+      }
       return 0;
   }
   return std::nullopt;

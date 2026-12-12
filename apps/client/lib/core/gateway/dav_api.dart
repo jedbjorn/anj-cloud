@@ -36,6 +36,7 @@ const listingFullWalkInterval = Duration(hours: 6);
 
 typedef _ListingRoot = ({
   List<RemoteItem> children,
+  String? identity,
   int? serverTime,
   Duration started,
   DateTime startedWall,
@@ -78,6 +79,7 @@ class DavCloud
     this.fullWalkInterval = listingFullWalkInterval,
     this.pruneShares = true,
     this.listingCache,
+    this.desktopListing = false,
     this.uploadLimit,
     this.onUploadLimit,
     this.uploadTimeout = uploadResponseTimeout,
@@ -102,6 +104,7 @@ class DavCloud
   HttpClient get client => _client;
   final bool folderDeletionQualified;
   final DavListingCache? listingCache;
+  final bool desktopListing;
 
   static HttpClient _newClient(SecurityContext context) =>
       HttpClient(context: context)
@@ -110,7 +113,11 @@ class DavCloud
 
   @override
   void networkChanged() {
-    discardPreparedListingRoot();
+    if (desktopListing) {
+      forgetListing();
+    } else {
+      discardPreparedListingRoot();
+    }
     final previous = _client;
     _client = _newClient(_securityContext);
     // Finish outstanding requests, but never reuse their sockets for a
@@ -299,6 +306,7 @@ class DavCloud
   Duration? _lastFullWalk;
   DateTime? _lastFullWalkWall;
   ListingAge? _savedAge;
+  String? _savedRootIdentity;
   bool _cacheLoaded = false;
   int? _cacheRevision;
   bool _closed = false;
@@ -372,6 +380,20 @@ class DavCloud
   bool _incomingAvailable = false;
   Future<List<RemoteItem>>? _snapshotInFlight;
 
+  int _folderRequests = 0;
+  int _shareRequests = 0;
+  int _listingMicros = 0;
+  String _listingReason = 'unlisted';
+
+  ({int folders, int shares, int reused, int micros, String reason})
+  get listingMetrics => (
+    folders: _folderRequests,
+    shares: _shareRequests,
+    reused: foldersReused,
+    micros: _listingMicros,
+    reason: _listingReason,
+  );
+
   /// Full walks completed and folders reused unlisted (test seam, metrics).
   int fullWalks = 0;
   int foldersReused = 0;
@@ -417,6 +439,7 @@ class DavCloud
   void _clearListing() {
     _listing = null;
     _savedAge = null;
+    _savedRootIdentity = null;
     _cacheLoaded = true;
     _preparedRoot = null;
     _incomingObserved = null;
@@ -430,12 +453,18 @@ class DavCloud
     if (_cacheLoaded) _clearListing();
     _cacheLoaded = true;
     final now = wallClock();
-    final saved = cache.load(origin, now, fullWalkInterval);
+    final saved = cache.load(
+      origin,
+      now,
+      fullWalkInterval,
+      desktop: desktopListing,
+    );
     _cacheRevision = cache.revision;
     if (saved == null) return;
     _listing = saved.folders;
     _incomingFingerprint = saved.shares;
     _savedAge = saved.age;
+    _savedRootIdentity = saved.rootIdentity;
     final full = DateTime.fromMillisecondsSinceEpoch(saved.age.fullWall);
     _lastFullWalkWall = full;
     _lastFullWalk = monotonic() - now.difference(full);
@@ -486,9 +515,12 @@ class DavCloud
     String propfind = listingPropfind,
     Map<String, int>? sizes,
     void Function(int?)? serverTime,
+    void Function(RemoteItem)? folderSelf,
     bool selectedItem = false,
   }) async {
     if (!selectedItem && _listingWanted != null) await _awaitListingTurn();
+    final watch = Stopwatch()..start();
+    if (!selectedItem) _folderRequests++;
     final response = await request(
       'PROPFIND',
       directory,
@@ -514,6 +546,7 @@ class DavCloud
     }
     final children = <RemoteItem>[];
     var sawDirectory = false;
+    final paths = <String>{};
     for (final node in xml.rootElement.childElements.where(
       (e) => e.name.local == 'response',
     )) {
@@ -541,6 +574,9 @@ class DavCloud
       }
       final path = segments.join('/');
       if (path.isNotEmpty) validateRelative(path);
+      if (desktopListing && !paths.add(path)) {
+        throw const CloudFailure('Duplicate cloud listing path.');
+      }
       final propstat = node.childElements
           .where((e) => e.name.local == 'propstat')
           .where(
@@ -558,7 +594,7 @@ class DavCloud
       }
       if (path == directory) {
         sawDirectory = true;
-        if (!selectedItem) continue;
+        if (!selectedItem && folderSelf == null) continue;
       } else if (selectedItem ||
           p.posix.dirname(path) != (directory.isEmpty ? '.' : directory)) {
         throw const CloudFailure(
@@ -586,24 +622,30 @@ class DavCloud
           .firstOrNull;
       final size = int.tryParse(property('size') ?? '');
       if (sizes != null && size != null && size >= 0) sizes[path] = size;
-      children.add(
-        RemoteItem(
-          path,
-          isDirectory ? ItemKind.directory : ItemKind.file,
-          etag,
-          size: int.tryParse(property('getcontentlength') ?? '') ?? 0,
-          fileId: fileId != null && fileId > 0 ? fileId : null,
-          modified: parseHttpDate(property('getlastmodified')),
-          permissions:
-              permissions != null &&
-                  RegExp(r'^[A-Z]{0,16}$').hasMatch(permissions)
-              ? permissions
-              : null,
-          shared:
-              shareTypes != null &&
-              shareTypes.childElements.any((e) => e.name.local == 'share-type'),
-        ),
+      final item = RemoteItem(
+        path,
+        isDirectory ? ItemKind.directory : ItemKind.file,
+        etag,
+        size: int.tryParse(property('getcontentlength') ?? '') ?? 0,
+        fileId: fileId != null && fileId > 0 ? fileId : null,
+        modified: parseHttpDate(property('getlastmodified')),
+        permissions:
+            permissions != null &&
+                RegExp(r'^[A-Z]{0,16}$').hasMatch(permissions)
+            ? permissions
+            : null,
+        shared:
+            shareTypes != null &&
+            shareTypes.childElements.any((e) => e.name.local == 'share-type'),
       );
+      if (path == directory && !selectedItem) {
+        if (item.kind != ItemKind.directory) {
+          throw const CloudFailure('The cloud collection has been replaced.');
+        }
+        folderSelf!(item);
+      } else {
+        children.add(item);
+      }
     }
     if (!sawDirectory) {
       throw const CloudFailure(
@@ -614,6 +656,7 @@ class DavCloud
       final date = parseHttpDate(response.headers.value('date'));
       serverTime(date == null ? null : date * 1000);
     }
+    if (!selectedItem) _listingMicros += watch.elapsedMicroseconds;
     return children;
   }
 
@@ -624,12 +667,23 @@ class DavCloud
     final startedWall = wallClock();
     try {
       int? serverTime;
+      String? identity;
       final children = await _listChildren(
         '',
         serverTime: (time) => serverTime = time,
+        folderSelf: !desktopListing
+            ? null
+            : (root) {
+                final rights = root.permissions;
+                if (rights != null && !rights.contains('G')) failure(403);
+                if (root.fileId != null && rights != null) {
+                  identity = jsonEncode([root.fileId, rights, root.shared]);
+                }
+              },
       );
       return (
         children: children,
+        identity: identity,
         serverTime: serverTime,
         started: started,
         startedWall: startedWall,
@@ -793,6 +847,9 @@ class DavCloud
         (sharesFresh &&
             outgoingFresh &&
             saved != null &&
+            (!desktopListing ||
+                (root.identity != null &&
+                    root.identity == _savedRootIdentity)) &&
             server != null &&
             wall >= saved.wall &&
             server >= saved.server &&
@@ -800,7 +857,15 @@ class DavCloud
                     saved.fullServer +
                     (monotonic() - root.started).inMilliseconds <
                 fullWalkInterval.inMilliseconds);
-    final previous = _fullWalkDue || !reusable ? null : _listing;
+    final fullDue = _fullWalkDue;
+    _listingReason = _listing == null
+        ? 'noTrustedGeneration'
+        : fullDue
+        ? 'periodicAudit'
+        : !reusable
+        ? 'validationChanged'
+        : 'incremental';
+    final previous = fullDue || !reusable ? null : _listing;
     if (cache != null && previous == null) {
       cache.invalidate();
       _savedAge = null;
@@ -846,53 +911,97 @@ class DavCloud
     // Folders still to visit: the item as its parent listed it (null for
     // the root), read before any of its children.
     final pending = <(String, RemoteItem?, bool)>[('', null, false)];
+    final limit = desktopListing ? 2 : 1;
     while (pending.isNotEmpty) {
-      final (directory, self, inheritedShare) = pending.removeLast();
-      final insideShare = inheritedShare || _isShareFolder(directory, self);
-      final stored = previous?[directory];
-      if (self != null &&
-          stored != null &&
-          !refreshParents.contains(directory) &&
-          stored.matches(self, persistent: persistent) &&
-          ((!persistent && pruneShares) ||
-              (!insideShare && !stored.holdsShare))) {
-        // Unchanged since the last complete listing: its stored subtree.
-        final reuse = [directory];
-        while (reuse.isNotEmpty) {
-          final path = reuse.removeLast();
-          final folder = previous![path]!;
-          folders[path] = folder;
-          foldersReused++;
-          for (final child in folder.children) {
+      final reads =
+          <
+            (
+              Future<List<RemoteItem>> Function(),
+              void Function(List<RemoteItem>),
+            )
+          >[];
+      while (pending.isNotEmpty && reads.length < limit) {
+        final (directory, self, inheritedShare) = pending.removeLast();
+        final insideShare = inheritedShare || _isShareFolder(directory, self);
+        final stored = previous?[directory];
+        if (self != null &&
+            stored != null &&
+            !refreshParents.contains(directory) &&
+            stored.matches(self, persistent: persistent) &&
+            ((!persistent && pruneShares) ||
+                (!insideShare && !stored.holdsShare))) {
+          // Unchanged since the last complete listing: its stored subtree.
+          final reuse = [directory];
+          while (reuse.isNotEmpty) {
+            final path = reuse.removeLast();
+            final folder = previous![path]!;
+            folders[path] = folder;
+            foldersReused++;
+            for (final child in folder.children) {
+              add(child);
+              if (child.kind != ItemKind.directory) continue;
+              final inner = previous[child.path];
+              if (inner != null &&
+                  inner.matches(child, persistent: persistent)) {
+                reuse.add(child.path);
+              } else {
+                pending.add((child.path, child, false)); // never stored: listed
+              }
+            }
+          }
+          continue;
+        }
+
+        void record(List<RemoteItem> children) {
+          folders[directory] = ListedFolder(self, children);
+          if (persistent && !changed) {
+            changed =
+                stored == null || !_sameChildren(stored.children, children);
+          }
+          for (final child in children) {
             add(child);
-            if (child.kind != ItemKind.directory) continue;
-            final inner = previous[child.path];
-            if (inner != null && inner.matches(child, persistent: persistent)) {
-              reuse.add(child.path);
-            } else {
-              pending.add((child.path, child, false)); // never stored: listed
+            if (child.kind == ItemKind.directory) {
+              pending.add((child.path, child, persistent && insideShare));
             }
           }
         }
-        continue;
-      }
-      final children = self == null
-          ? root.children
-          : await _listChildren(directory);
-      folders[directory] = ListedFolder(self, children);
-      if (persistent && !changed) {
-        changed = stored == null || !_sameChildren(stored.children, children);
-      }
-      for (final child in children) {
-        add(child);
-        if (child.kind == ItemKind.directory) {
-          pending.add((child.path, child, persistent && insideShare));
+
+        if (self == null) {
+          record(root.children);
+          continue;
         }
+        reads.add((
+          () => _listChildren(
+            directory,
+            folderSelf: !desktopListing
+                ? null
+                : (observed) {
+                    if (observed.etag != self.etag ||
+                        observed.fileId != self.fileId ||
+                        observed.permissions != self.permissions ||
+                        observed.shared != self.shared) {
+                      throw const CloudFailure(
+                        'A cloud folder changed during discovery. Retrying.',
+                      );
+                    }
+                  },
+          ),
+          record,
+        ));
+      }
+      // Wait for the whole bounded batch before taking more work. A failure
+      // ends traversal after the outstanding reads settle; nothing is published.
+      final children = await Future.wait([
+        for (final (read, _) in reads) read(),
+      ]);
+      for (var index = 0; index < reads.length; index++) {
+        reads[index].$2(children[index]);
       }
     }
     _markShareFolders(folders);
-    // A cache-enabled snapshot can feed reconciliation only while its
-    // generation is current. Preserve the existing desktop behavior.
+    if (desktopListing) await _awaitListingTurn();
+    // A cache-enabled snapshot feeds reconciliation only while its
+    // connection and cache generation are current.
     if (cache != null &&
         (generation != _generation ||
             traversalRevision != cache.revision ||
@@ -905,7 +1014,11 @@ class DavCloud
         _lastFullWalkWall = wallClock();
         fullWalks++;
       }
-      if (cache != null && sharesFresh && outgoingFresh && server != null) {
+      if (cache != null &&
+          sharesFresh &&
+          outgoingFresh &&
+          server != null &&
+          (!desktopListing || root.identity != null)) {
         final finished = wallClock().millisecondsSinceEpoch;
         if (finished >= wall) {
           final age = (
@@ -920,8 +1033,10 @@ class DavCloud
             age,
             _incomingFingerprint!,
             changed: changed,
+            rootIdentity: root.identity,
           );
           _savedAge = age;
+          _savedRootIdentity = root.identity;
         } else {
           cache.invalidate();
           _savedAge = null;
@@ -1302,6 +1417,8 @@ class DavCloud
 
   @override
   Future<List<IncomingShare>?> incomingShares() async {
+    if (desktopListing && _listingWanted != null) await _awaitListingTurn();
+    _shareRequests++;
     _loadListing();
     final started = monotonic();
     final startedWall = wallClock();
@@ -1349,6 +1466,8 @@ class DavCloud
 
   @override
   Future<List<OutgoingShare>> outgoingShares() async {
+    if (desktopListing && _listingWanted != null) await _awaitListingTurn();
+    _shareRequests++;
     final shares = _list(await _sharing('GET', '/v1/shares/outgoing'))
         .map(OutgoingShare.fromJson)
         .toList();

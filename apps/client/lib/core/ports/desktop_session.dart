@@ -19,6 +19,18 @@ abstract interface class WindowControl {
   Future<void> exit();
 }
 
+/// A runner that owns native close, verified hide, session ending, and local
+/// lifecycle diagnostics. Other desktops can use only [WindowControl].
+abstract interface class NativeLifecycleWindow implements WindowControl {
+  set onCloseRequested(void Function()? callback);
+  set onSessionEnd(Future<void> Function()? callback);
+  bool get endingSession;
+  Future<bool> hideToTray();
+  Future<void> startTrace(Directory profile);
+  void record(String event);
+  Future<void> exportTrace(Directory profile, String destination);
+}
+
 /// What the lifecycle needs from a tray, so it can be faked in tests.
 abstract interface class TrayControl {
   /// A StatusNotifierWatcher exists and reports a registered host.
@@ -57,7 +69,7 @@ abstract interface class DesktopSession {
   /// Asks the instance already running [profile] to show its window.
   Future<bool> activateExisting(String? profile);
 
-  /// Starts the tray; null when there is none (Close then quits).
+  /// Starts the tray; null when the platform has no available tray service.
   Future<TrayControl?> startTray({
     required void Function() onOpen,
     required void Function() onTogglePause,
@@ -66,7 +78,7 @@ abstract interface class DesktopSession {
 
   WindowControl window();
 
-  /// After [startTray] returned a tray: lets a later launch for [profile]
-  /// show this window instead of starting a second process.
+  /// Lets a later launch for [profile] show this window instead of starting
+  /// a second process. Linux and macOS initialize their transport in [startTray].
   Future<void> claimActivation(String profile, void Function() onActivate);
 }

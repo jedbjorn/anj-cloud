@@ -25,11 +25,15 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
-  desktop_ = std::make_unique<DesktopIntegration>(flutter_controller_->engine(), GetHandle());
+  desktop_ = std::make_unique<DesktopIntegration>(flutter_controller_->engine(), GetHandle(),
+                                                  background_, trace_);
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    if (!background_) this->Show();
+    if (!background_) {
+      this->Show();
+      trace_.Record("window_shown", GetHandle());
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -53,6 +57,7 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_DESTROY) trace_.WindowDestroyed(hwnd);
   // Tray, activation and session-end messages come first.
   if (desktop_) {
     std::optional<LRESULT> handled = desktop_->HandleMessage(hwnd, message, wparam, lparam);

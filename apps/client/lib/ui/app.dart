@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 
@@ -12,6 +13,7 @@ import '../core/app/controller.dart';
 import '../core/app/fetch_jobs.dart';
 import '../core/gateway/fetch_api.dart' show FetchJob;
 import '../core/sync/bulk_targets.dart';
+import '../core/sync/desktop_timing.dart';
 import '../core/sync/editor_diagnostic.dart';
 import '../core/ports/phone_folders.dart';
 import 'create_folder_dialog.dart';
@@ -85,8 +87,10 @@ enum _AppAction {
   wifiOnly,
   notifications,
   updates,
+  syncTiming,
   appsAccess,
   phoneFolders,
+  exportLifecycle,
   quit,
 }
 
@@ -98,6 +102,7 @@ class CloudApp extends StatelessWidget {
     this.notices,
     this.autostart,
     this.updater,
+    this.exportLifecycle,
     this.rootPicker = true,
     this.touchInput = false,
     this.autostartLabel = 'Start at login',
@@ -113,6 +118,7 @@ class CloudApp extends StatelessWidget {
 
   /// The in-app updater (spec #37); null for builds that cannot update.
   final DesktopUpdater? updater;
+  final Future<void> Function(String)? exportLifecycle;
 
   /// Desktop only (spec #28 Phone Layout): the root folder picker and the
   /// root's path. Android's root is fixed app-private storage.
@@ -154,6 +160,7 @@ class CloudApp extends StatelessWidget {
         notices: notices,
         autostart: autostart,
         updater: updater,
+        exportLifecycle: exportLifecycle,
         rootPicker: rootPicker,
         touchInput: touchInput,
         autostartLabel: autostartLabel,
@@ -181,6 +188,7 @@ class ClientHome extends StatefulWidget {
     this.notices,
     this.autostart,
     this.updater,
+    this.exportLifecycle,
     this.rootPicker = true,
     this.touchInput = false,
     this.autostartLabel = 'Start at login',
@@ -194,6 +202,7 @@ class ClientHome extends StatefulWidget {
   final LifecycleNotices? notices;
   final AutostartControl? autostart;
   final DesktopUpdater? updater;
+  final Future<void> Function(String)? exportLifecycle;
   final bool rootPicker;
   final bool touchInput;
 
@@ -485,6 +494,25 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
     });
   }
 
+  Future<void> _exportSyncTiming() async {
+    try {
+      final destination = await getSaveLocation(
+        suggestedName: 'anj-cloud-sync-timing.jsonl',
+      );
+      if (destination == null || !mounted) return;
+      final data = await DesktopTiming.export(widget.controller.profile);
+      await XFile.fromData(
+        utf8.encode(data),
+        mimeType: 'application/x-ndjson',
+      ).saveTo(destination.path);
+    } on Object {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not export sync timing.')),
+      );
+    }
+  }
+
   Future<void> _toggleAutostart() async {
     final manager = widget.autostart;
     final current = _autostart;
@@ -507,8 +535,28 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _exportLifecycle() async {
+    try {
+      final destination = await getSaveLocation(
+        suggestedName: 'anj-cloud-lifecycle.json',
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'JSON', extensions: ['json']),
+        ],
+      );
+      if (destination == null || !mounted) return;
+      await widget.exportLifecycle!(destination.path);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Lifecycle trace exported.')),
+        );
+      }
+    } on Object {
+      if (mounted) showError(context, 'Could not export the lifecycle trace.');
+    }
+  }
+
   Future<bool> _confirmQuitWithoutTray() async {
-    if (!mounted) return true;
+    if (!mounted) return false;
     final quit = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -1092,9 +1140,13 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                         );
                       case _AppAction.notifications:
                         unawaited(widget.mobile?.openNotificationSettings());
+                      case _AppAction.syncTiming:
+                        unawaited(_exportSyncTiming());
                       case _AppAction.updates:
                         unawaited(widget.androidUpdater?.check(manual: true));
                         unawaited(widget.updater?.check(manual: true));
+                      case _AppAction.exportLifecycle:
+                        unawaited(_exportLifecycle());
                       case _AppAction.quit:
                         unawaited(lifecycle?.quit());
                     }
@@ -1156,6 +1208,16 @@ class _ClientHomeState extends State<ClientHome> with TickerProviderStateMixin {
                             !(widget.androidUpdater?.busy ??
                                 widget.updater!.busy),
                         child: const Text('Check for updates'),
+                      ),
+                    if (controller.desktopTiming != null)
+                      const PopupMenuItem(
+                        value: _AppAction.syncTiming,
+                        child: Text('Export sync timing'),
+                      ),
+                    if (widget.exportLifecycle != null)
+                      const PopupMenuItem(
+                        value: _AppAction.exportLifecycle,
+                        child: Text('Export lifecycle trace…'),
                       ),
                     if (lifecycle != null)
                       const PopupMenuItem(

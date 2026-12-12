@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a clean committed Linux x86_64 runtime bundle with integrity receipts."""
+import argparse
 import gzip
 import hashlib
 import io
@@ -30,9 +31,11 @@ def digest(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        sys.exit("Usage: python3 apps/client/tool/package_linux.py /absolute/absent/output-directory")
-    destination = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path, help="Absolute output directory, which must be absent")
+    parser.add_argument("--public-release", action="store_true", help="Use only ANJ_RELEASE_PUBLIC_KEY and generic pairing defaults")
+    args = parser.parse_args()
+    destination = args.destination
     if not destination.is_absolute() or destination.exists() or destination.is_symlink():
         sys.exit("Output must be an absolute, absent user-owned directory.")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -44,6 +47,14 @@ def main():
     sdk = Path(os.environ.get("FLUTTER_SDK", os.path.expanduser("~/.local/share/anj-cloud/toolchains/flutter-3.47.9"))).resolve()
     if not (sdk / "bin/flutter").is_file():
         sys.exit("Set FLUTTER_SDK to the pinned Flutter 3.47.9 SDK.")
+    import apply_profile
+    from deploy import release
+
+    try:
+        profile = (apply_profile.public_build_profile(os.environ.get("ANJ_RELEASE_PUBLIC_KEY", ""))
+                   if args.public_release else apply_profile.deployment_profile.load())
+    except release.Refused as error:
+        sys.exit(str(error))
     # No host compiler, CRT, pub cache, build output, or environment is mounted.
     # A fresh git archive also excludes ignored native assets and stale objects.
     image_tag = "anj-cloud-linux-builder:debian12"
@@ -56,10 +67,8 @@ def main():
             subprocess.run(["git", "archive", "--format=tar", head], cwd=REPO, stdout=archive_stream, check=True)
         # The deployment profile's release key and origin are untracked, so the archive lacks them:
         # add them to the archive (never to the checkout) before the isolated build reads it.
-        sys.path.insert(0, str(REPO / "apps/client/tool"))
-        import apply_profile
         with tarfile.open(staging / "source.tar", "a") as archive:
-            for relative, text in apply_profile.render(apply_profile.deployment_profile.load()).items():
+            for relative, text in apply_profile.render(profile).items():
                 data = text.encode()
                 member = tarfile.TarInfo(f"apps/client/{relative}")
                 member.size, member.mode, member.mtime = len(data), 0o644, 0

@@ -68,6 +68,7 @@ class Manifest implements RowTracker {
     this.profile, {
     CommitDurability? durability,
     bool groupCommits = true,
+    this.measureWrites = false,
   }) : _durability = groupCommits
            ? durability ?? platformCommitDurability()
            : null {
@@ -200,6 +201,23 @@ class Manifest implements RowTracker {
   int rowsPersisted = 0;
   int transactions = 0;
 
+  final bool measureWrites;
+  final Stopwatch _writeTime = Stopwatch();
+  int get databaseWriteMicros => _writeTime.elapsedMicroseconds;
+
+  void _measureWrite(void Function() action) {
+    if (!measureWrites || _writeTime.isRunning) {
+      action();
+      return;
+    }
+    _writeTime.start();
+    try {
+      action();
+    } finally {
+      _writeTime.stop();
+    }
+  }
+
   int _cacheRowsPersisted = 0;
 
   /// Settings for a derived cache do not indicate changes to sync.
@@ -264,7 +282,9 @@ class Manifest implements RowTracker {
   /// destructive root change, does not proceed). The engine calls it at the
   /// end of every pass and before every destructive root change; a settings
   /// write and [close] are commit points too.
-  void commitPoint() {
+  void commitPoint() => _measureWrite(() => _commitPoint());
+
+  void _commitPoint() {
     if (unflushedCommits == 0) return;
     final durability = _durability;
     if (durability != null) {
@@ -323,7 +343,10 @@ class Manifest implements RowTracker {
             key,
           ]).firstOrNull?['value']
           as String?;
-  void setSetting(String key, String value, {bool cache = false}) {
+  void setSetting(String key, String value, {bool cache = false}) =>
+      _measureWrite(() => _setSetting(key, value, cache: cache));
+
+  void _setSetting(String key, String value, {bool cache = false}) {
     if (setting(key) == value) return;
     db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', [key, value]);
     rowsPersisted++;
@@ -335,7 +358,10 @@ class Manifest implements RowTracker {
     }
   }
 
-  void deleteSetting(String key, {bool cache = false}) {
+  void deleteSetting(String key, {bool cache = false}) =>
+      _measureWrite(() => _deleteSetting(key, cache: cache));
+
+  void _deleteSetting(String key, {bool cache = false}) {
     if (setting(key) == null) return;
     db.execute('DELETE FROM settings WHERE key=?', [key]);
     rowsPersisted += db.updatedRows;
@@ -346,7 +372,10 @@ class Manifest implements RowTracker {
     }
   }
 
-  void transaction(void Function() action) {
+  void transaction(void Function() action) =>
+      _measureWrite(() => _transaction(action));
+
+  void _transaction(void Function() action) {
     db.execute('BEGIN IMMEDIATE');
     try {
       action();
@@ -390,7 +419,10 @@ class Manifest implements RowTracker {
     return (entries: entryRows, operations: operationRows);
   }
 
-  void save({Map<String, String> settings = const {}}) {
+  void save({Map<String, String> settings = const {}}) =>
+      _measureWrite(() => _save(settings: settings));
+
+  void _save({Map<String, String> settings = const {}}) {
     final changed = _pending(_dirtyEntries, {
       ..._dirtyOperations,
       ..._volatileOperations,

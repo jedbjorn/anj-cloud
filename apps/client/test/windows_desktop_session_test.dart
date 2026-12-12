@@ -89,15 +89,22 @@ void main() {
   });
 
   test('the window shows, hides and relays activation', () async {
-    fakeRunner('cloud.anj/window', (call) => call.method == 'activateExisting');
+    fakeRunner(
+      'cloud.anj/window',
+      (call) => call.method == 'activateExisting' || call.method == 'hide',
+    );
     final window = WindowsWindow();
     await window.show();
-    await window.hide();
+    expect(await window.hideToTray(), isTrue);
     expect(calls['cloud.anj/window']!.map((c) => c.method), ['show', 'hide']);
     var activated = 0;
     window.onActivate = () => activated++;
     await fromRunner('cloud.anj/window', 'activate');
     expect(activated, 1);
+    var closes = 0;
+    window.onCloseRequested = () => closes++;
+    await fromRunner('cloud.anj/window', 'closeRequested');
+    expect(closes, 1);
     expect(await window.activateExisting(r'C:\p'), isTrue);
     expect(calls['cloud.anj/window']!.last.arguments, {'profile': r'C:\p'});
   });
@@ -135,47 +142,28 @@ void main() {
     fakeRunner('cloud.anj/window', (_) => null);
     final window = WindowsWindow(
       sessionEndLimit: const Duration(milliseconds: 50),
-    )..onSessionEnd = () {};
+    )..onSessionEnd = () => Completer<void>().future;
     await fromRunner('cloud.anj/window', 'endSession');
     expect(window.onSessionEnd, isNotNull);
   });
 
-  test('the session claims activation only with a tray', () async {
-    fakeRunner(
-      'cloud.anj/tray',
-      (call) => call.method == 'start' ? true : null,
-    );
+  test('the session claims activation without a tray', () async {
     fakeRunner('cloud.anj/window', (call) => call.method == 'claimActivation');
     final session = WindowsDesktopSession();
-    final quits = <int>[];
-    final tray = await session.startTray(
-      onOpen: () {},
-      onTogglePause: () {},
-      onQuit: () => quits.add(1),
+    expect(
+      await session.startTray(
+        onOpen: () {},
+        onTogglePause: () {},
+        onQuit: () {},
+      ),
+      isNull,
     );
-    expect(tray, isNotNull);
-    await session.claimActivation(r'C:\profile', () {});
+    var activated = 0;
+    await session.claimActivation(r'C:\profile', () => activated++);
     expect(calls['cloud.anj/window']!.single.method, 'claimActivation');
-    // Session end takes the tray's Quit path.
-    (session.window() as WindowsWindow).onSessionEnd!();
-    expect(quits, [1]);
+    await fromRunner('cloud.anj/window', 'activate');
+    expect(activated, 1);
   });
-
-  test(
-    'without the runner channel there is no tray (Close then quits)',
-    () async {
-      final session = WindowsDesktopSession();
-      expect(
-        await session.startTray(
-          onOpen: () {},
-          onTogglePause: () {},
-          onQuit: () {},
-        ),
-        isNull,
-      );
-      await session.claimActivation(r'C:\profile', () {});
-    },
-  );
 
   test('secret files are named by a hash, never by the key', () {
     final secrets = DpapiSecrets(directory: r'C:\x\secrets');

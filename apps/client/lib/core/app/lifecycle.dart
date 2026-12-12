@@ -49,6 +49,8 @@ class LifecycleNotices {
   }
 }
 
+enum DesktopQuitSource { menu, tray, signal, session, update, close }
+
 /// Close, hide, reopen and quit (decision #40, spec #16 lifecycle rules).
 ///
 /// - Close with a tray host hides the window; sync continues.
@@ -65,6 +67,11 @@ class DesktopLifecycle extends ChangeNotifier {
     required this.stopSync,
     this.tray,
     this.onShown,
+    this.onHidden,
+    this.hideToTray,
+    this.requireCloseHandler = false,
+    this.confirmEveryNoTrayClose = false,
+    this.record,
     this.notices,
     this.background = false,
     this.trayWait = const Duration(seconds: 30),
@@ -76,6 +83,14 @@ class DesktopLifecycle extends ChangeNotifier {
   /// Cooperative worker stop; returns whether it was clean.
   final Future<bool> Function() stopSync;
   final void Function()? onShown;
+  final void Function()? onHidden;
+
+  /// Windows checks the Shell registration in the same native call as hide.
+  /// A false reply leaves the window accessible.
+  final Future<bool> Function()? hideToTray;
+  final bool requireCloseHandler;
+  final bool confirmEveryNoTrayClose;
+  final void Function(String)? record;
   final LifecycleNotices? notices;
   final bool background;
   final Duration trayWait;
@@ -91,9 +106,15 @@ class DesktopLifecycle extends ChangeNotifier {
 
   static const closeNotice = 'closeWithoutTray';
   StreamSubscription<bool>? _hosts;
-  Future<bool>? _confirming;
+  Future<void>? _quitFuture;
+  bool _handlingClose = false;
+  int _openRequests = 0;
 
   bool get hasTray => tray?.hostAvailable ?? false;
+
+  // The Windows runner can probe a newly recovered icon before its host
+  // event reaches Dart. A platform without a verifier uses the cached host.
+  bool get _canTryHide => hasTray || (hideToTray != null && tray != null);
 
   Future<void> start() async {
     _hosts = tray?.hostChanges.listen(_hostChanged);
@@ -101,7 +122,7 @@ class DesktopLifecycle extends ChangeNotifier {
       onShown?.call();
       return;
     }
-    if (await _waitForHost() || quitting) return;
+    if (visible || await _waitForHost() || quitting) return;
     note =
         'No $desktopTrayName was found, so AnJ Cloud is shown in this window. '
         'Closing it stops sync.';
@@ -144,32 +165,51 @@ class DesktopLifecycle extends ChangeNotifier {
 
   /// The window manager asked to close the window. Never closes directly.
   Future<void> closeRequested() async {
-    if (quitting) return;
-    if (hasTray) {
-      await _hide();
-      return;
-    }
-    if (!(notices?[closeNotice] ?? false)) {
+    if (quitting || _handlingClose) return;
+    _handlingClose = true;
+    final openRequests = _openRequests;
+    try {
+      if (_canTryHide && await _hide(openRequests)) return;
+      if (quitting || openRequests != _openRequests) return;
       final confirm = confirmQuitWithoutTray;
-      if (confirm != null) {
-        // A second Close while the notice is open shares it (no stacking).
-        final pending = _confirming ??= confirm();
-        final bool quit;
-        try {
-          quit = await pending;
-        } finally {
-          if (identical(_confirming, pending)) _confirming = null;
-        }
-        if (!quit) return;
+      if (confirm == null && requireCloseHandler) {
+        record?.call('close_no_handler');
+        if (!visible) await _show();
+        return;
       }
-      notices?.mark(closeNotice);
+      if (confirmEveryNoTrayClose || !(notices?[closeNotice] ?? false)) {
+        if (confirm != null) {
+          record?.call('close_prompt');
+          final bool consent;
+          try {
+            consent = await confirm();
+          } on Object {
+            record?.call('close_prompt_failed');
+            if (!visible) await _show();
+            return;
+          }
+          if (!consent ||
+              (requireCloseHandler && confirmQuitWithoutTray != confirm)) {
+            record?.call('close_cancelled');
+            if (!visible) await _show();
+            return;
+          }
+          if (quitting || openRequests != _openRequests) return;
+          record?.call('close_consented');
+          if (_canTryHide && await _hide(openRequests)) return;
+          if (quitting || openRequests != _openRequests) return;
+        }
+        if (!confirmEveryNoTrayClose) notices?.mark(closeNotice);
+      }
+      await quit(source: DesktopQuitSource.close);
+    } finally {
+      _handlingClose = false;
     }
-    await quit();
   }
 
   /// Tray Open, `Activate()` from a second launch, or the app menu.
   Future<void> open() async {
-    if (quitting) return;
+    _openRequests++;
     await _show();
   }
 
@@ -178,23 +218,55 @@ class DesktopLifecycle extends ChangeNotifier {
     visible = true;
     notifyListeners();
     await window.show();
-    onShown?.call();
+    if (!quitting) onShown?.call();
   }
 
-  Future<void> _hide() async {
+  Future<bool> _hide(int openRequests) async {
+    final verifiedHide = hideToTray;
+    if (verifiedHide != null) {
+      try {
+        if (!await verifiedHide()) return false;
+      } on Object {
+        // If the channel lost the reply, restore before any exit decision.
+        await _show();
+        return true;
+      }
+      if (quitting || openRequests != _openRequests) return true;
+      if (!hasTray) {
+        // A subsequent native loss may already have restored the window.
+        await _show();
+        return true;
+      }
+    }
     visible = false;
+    onHidden?.call();
     notifyListeners();
-    await window.hide();
+    if (verifiedHide == null) await window.hide();
+    return true;
   }
 
-  /// Explicit Quit (tray, app menu, SIGTERM). Idempotent.
-  Future<void> quit() async {
-    if (quitting) return;
+  /// Explicit Quit (tray, app menu, SIGTERM), session end or update handoff.
+  /// A concurrent caller joins the same checkpoint and exit.
+  Future<void> quit({DesktopQuitSource source = DesktopQuitSource.menu}) {
+    final pending = _quitFuture;
+    if (pending != null) return pending;
+    final done = Completer<void>();
+    _quitFuture = done.future;
+    unawaited(
+      _quit(source).then((_) => done.complete(), onError: done.completeError),
+    );
+    return done.future;
+  }
+
+  Future<void> _quit(DesktopQuitSource source) async {
     quitting = true;
+    record?.call('quit_${source.name}');
     notifyListeners();
+    var checkpoint = false;
     try {
-      await stopSync();
+      checkpoint = await stopSync();
     } finally {
+      record?.call(checkpoint ? 'checkpoint_clean' : 'checkpoint_incomplete');
       await _hosts?.cancel();
       try {
         await tray?.close();

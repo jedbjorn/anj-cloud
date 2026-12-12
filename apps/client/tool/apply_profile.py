@@ -38,6 +38,19 @@ def render(profile):
     return files
 
 
+def public_build_profile(key):
+    """Use only the Actions verification key, with the generic pairing defaults."""
+    from deploy import release
+
+    line = key.strip()
+    if not line or len(line.splitlines()) != 1:
+        raise release.Refused("ANJ_RELEASE_PUBLIC_KEY must contain one Ed25519 public key")
+    public = release.parse_public(line)
+    if public is None:
+        raise release.Refused("ANJ_RELEASE_PUBLIC_KEY must contain one Ed25519 public key")
+    return {"placeholder": True, "release": {"public_key": release.public_line(public)}}
+
+
 def apply(root=REPO, profile=None):
     profile = profile or deployment_profile.load()
     client = Path(root) / "apps/client"

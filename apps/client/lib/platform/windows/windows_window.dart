@@ -1,18 +1,18 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show AppExitType;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/ports/desktop_session.dart';
+import 'windows_lifecycle_export.dart';
 
 /// Windows [WindowControl] over the runner's `cloud.anj/window` channel
 /// (windows/runner/desktop_integration.cpp): show (restored and brought
 /// forward), hide (Close to the tray, #40), and exit. The same channel
 /// carries the runner's two events: `activate` (a second launch, through the
 /// activation pipe) and `endSession` (logoff or shutdown).
-class WindowsWindow implements WindowControl {
+class WindowsWindow implements NativeLifecycleWindow {
   WindowsWindow({
     this.fallback = const Duration(seconds: 5),
     this.sessionEndLimit = const Duration(seconds: 12),
@@ -35,29 +35,36 @@ class WindowsWindow implements WindowControl {
   /// A later launch of this profile asked for the window.
   void Function()? onActivate;
 
-  /// Logoff or shutdown: the explicit Quit path (stop sync, close the tray).
-  /// Its final [exit] does not end the process: Windows does, after the
-  /// runner's WM_ENDSESSION returns.
-  void Function()? onSessionEnd;
+  /// Native WM_CLOSE is vetoed even while Dart is still starting.
+  @override
+  void Function()? onCloseRequested;
 
-  Completer<void>? _ending;
+  /// Logoff or shutdown joins the lifecycle's cooperative Quit.
+  @override
+  Future<void> Function()? onSessionEnd;
+
+  bool _ending = false;
+  @override
+  bool get endingSession => _ending;
 
   Future<Object?> _handle(MethodCall call) async {
     switch (call.method) {
       case 'activate':
         onActivate?.call();
         return null;
-      case 'endSession':
-        final ending = _ending ??= Completer<void>();
-        final quit = onSessionEnd;
-        if (quit == null) return null;
-        quit();
-        try {
-          await ending.future.timeout(sessionEndLimit);
-        } on TimeoutException {
-          stderr.writeln('anj-cloud: sync did not stop before session end');
-        }
+      case 'closeRequested':
+        onCloseRequested?.call();
         return null;
+      case 'endSession':
+        _ending = true;
+        final quit = onSessionEnd;
+        if (quit == null) return false;
+        try {
+          await quit().timeout(sessionEndLimit);
+          return true;
+        } on Object {
+          return false;
+        }
     }
     throw MissingPluginException(call.method);
   }
@@ -66,21 +73,50 @@ class WindowsWindow implements WindowControl {
   Future<void> show() => channel.invokeMethod<void>('show');
 
   @override
-  Future<void> hide() => channel.invokeMethod<void>('hide');
+  Future<void> hide() async {
+    await hideToTray();
+  }
+
+  @override
+  Future<bool> hideToTray() async =>
+      await channel.invokeMethod<bool>('hide') ?? false;
 
   @override
   Future<void> exit() async {
-    final ending = _ending;
-    if (ending != null) {
-      // Session end: sync has stopped; the runner returns from WM_ENDSESSION
-      // and Windows ends the process (closing the profile lock handle).
-      if (!ending.isCompleted) ending.complete();
-      return;
-    }
-    // As on Linux: sync has stopped; end the process if the embedder does not.
+    // The runner returns from WM_ENDSESSION and destroys the window after
+    // _handle replies. An explicit Quit asks the runner to do it directly.
+    if (_ending) return;
     Timer(fallback, () => exitProcess(0));
-    await ServicesBinding.instance.exitApplication(AppExitType.required);
+    try {
+      await channel.invokeMethod<void>('exit');
+    } on Object {
+      // The timer is the last resort for an unavailable runner channel.
+    }
   }
+
+  @override
+  Future<void> startTrace(Directory profile) async {
+    try {
+      await channel.invokeMethod<void>('startTrace', {'profile': profile.path});
+    } on Object {
+      // An unavailable diagnostic channel leaves the client usable.
+    }
+  }
+
+  @override
+  void record(String event) => unawaited(_record(event));
+
+  Future<void> _record(String event) async {
+    try {
+      await channel.invokeMethod<void>('trace', event);
+    } on Object {
+      // Recording is best effort, including during teardown.
+    }
+  }
+
+  @override
+  Future<void> exportTrace(Directory profile, String destination) =>
+      WindowsLifecycleExport(profile).save(destination);
 
   /// Asks the instance already running [profile] to show its window.
   Future<bool> activateExisting(String profile) async =>

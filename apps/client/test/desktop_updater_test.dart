@@ -156,15 +156,17 @@ void main() {
   String? blocking;
   late ValueNotifier<int> busy;
 
-  DesktopUpdater updater({String? key}) => DesktopUpdater(
-    feed: feed,
-    port: port,
-    directory: updates,
-    loadKey: () async => key ?? keyText,
-    quit: () async => events.add('quit'),
-    blocker: () => blocking,
-    busySignal: busy,
-  );
+  DesktopUpdater updater({String? key, void Function(String)? trace}) =>
+      DesktopUpdater(
+        feed: feed,
+        port: port,
+        directory: updates,
+        loadKey: () async => key ?? keyText,
+        quit: () async => events.add('quit'),
+        blocker: () => blocking,
+        busySignal: busy,
+        recordLifecycle: trace,
+      );
 
   setUp(() {
     feed = FakeFeed();
@@ -356,6 +358,36 @@ void main() {
       expect(port.calls.last, 'handOver 11.tar.gz');
       expect(events, ['quit']);
       expect(update.phase, DesktopUpdatePhase.installing);
+    },
+  );
+
+  test(
+    'cancelled acceptance can be requeued without a duplicate handoff',
+    () async {
+      feed.served = await signed(11);
+      final trace = <String>[];
+      final update = updater(trace: trace.add);
+      await update.start();
+      await idle(update);
+      blocking = 'files finish syncing';
+      final cancelled = update.updateNow();
+      update.cancelWaiting();
+      final accepted = update.updateNow();
+      await cancelled;
+      expect(port.calls.where((c) => c.startsWith('handOver')), isEmpty);
+      blocking = null;
+      busy.value++;
+      await accepted;
+      expect(port.calls.where((c) => c.startsWith('handOver')), [
+        'handOver 11.tar.gz',
+      ]);
+      expect(trace, [
+        'update_accepted',
+        'update_cancelled',
+        'update_accepted',
+        'update_handoff',
+      ]);
+      expect(events, ['quit']);
     },
   );
 

@@ -31,7 +31,6 @@ class WindowsDesktopSession implements DesktopSession {
   /// anj_rootfs.dll override (tests).
   final String? library;
   WindowsWindow? _window;
-  ChannelTray? _tray;
 
   /// `%LOCALAPPDATA%\anj-cloud\profile` (spec #32 Locations, #134): nothing
   /// of the client's state roams. A profile at the earlier default (Roaming
@@ -65,13 +64,22 @@ class WindowsDesktopSession implements DesktopSession {
   @override
   Future<bool> activateExisting(String? profile) async {
     if (profile == null) return false;
+    final windows = window();
+    final elapsed = Stopwatch()..start();
     try {
-      return await (window() as WindowsWindow)
-          .activateExisting(profile)
-          .timeout(const Duration(seconds: 5));
-    } catch (_) {
+      // The owner can be between taking its lock and creating the pipe.
+      do {
+        if (await windows
+            .activateExisting(profile)
+            .timeout(const Duration(milliseconds: 750))) {
+          return true;
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      } while (elapsed.elapsed < const Duration(seconds: 3));
+    } on Object {
       return false;
     }
+    return false;
   }
 
   @override
@@ -80,8 +88,6 @@ class WindowsDesktopSession implements DesktopSession {
     required void Function() onTogglePause,
     required void Function() onQuit,
   }) async {
-    // Session end takes the Quit path whether or not a tray appears.
-    (window() as WindowsWindow).onSessionEnd = onQuit;
     final tray = ChannelTray(
       onOpen: onOpen,
       onTogglePause: onTogglePause,
@@ -90,27 +96,29 @@ class WindowsDesktopSession implements DesktopSession {
     try {
       await tray.start().timeout(const Duration(seconds: 5));
     } catch (error) {
-      // No runner channel: no tray, so Close quits (never an invisible
-      // process).
+      // The window and activation channel are independent of this channel.
       stderr.writeln('anj-cloud: tray unavailable: $error');
+      try {
+        await tray.close().timeout(const Duration(seconds: 1));
+      } on Object {
+        // The channel may be unavailable altogether.
+      }
       return null;
     }
     // Explorer may not be up yet (a login start): the lifecycle waits for
     // the runner's TaskbarCreated report through hostChanges.
-    _tray = tray;
     return tray;
   }
 
   @override
-  WindowControl window() => _window ??= WindowsWindow();
+  WindowsWindow window() => _window ??= WindowsWindow();
 
   @override
   Future<void> claimActivation(
     String profile,
     void Function() onActivate,
   ) async {
-    if (_tray == null) return;
-    final window = this.window() as WindowsWindow;
+    final window = this.window();
     window.onActivate = onActivate;
     try {
       if (!await window

@@ -13,6 +13,8 @@ import 'core/local/root_move.dart';
 import 'core/ports/platform_adapters.dart';
 import 'core/ports/desktop_session.dart';
 import 'core/state/manifest.dart';
+import 'core/sync/desktop_timing.dart';
+import 'core/sync/sync_schedule.dart';
 import 'core/update/desktop_updater.dart';
 import 'core/update/release.dart';
 import 'mobile_main.dart';
@@ -31,6 +33,7 @@ Future<void> main(List<String> arguments) async {
 /// The desktop entry: command-line arguments, the profile lifetime lock, the
 /// tray and the window lifecycle (spec #28 Shared seams).
 Future<void> desktopMain(List<String> arguments) async {
+  final elapsed = Stopwatch()..start();
   String? profile;
   String? managerCommand;
   String? defaultRoot;
@@ -129,30 +132,77 @@ Future<void> desktopMain(List<String> arguments) async {
   if (moveRoot != null) {
     await _moveRoot(lifetime.profile, adapters, moveRoot, knownRoots);
   }
+  final timing = DesktopTiming(
+    lifetime.profile,
+    build: DesktopTiming.installedBuild(),
+    source: 'ui',
+    elapsedBeforeStart: elapsed.elapsed,
+  )..record('processStarted', {'background': background});
   final controller = ClientController(
     lifetime.profile,
+    desktopForeground: true,
+    desktopTiming: timing,
     placement: adapters.rootPlacement(reservedParent: defaultRoot),
   );
   final notices = LifecycleNotices(lifetime.profile)..load();
-  late final DesktopLifecycle lifecycle;
+  final window = session.window();
+  final native = window is NativeLifecycleWindow ? window : null;
+  DesktopLifecycle? activeLifecycle;
+  var openOnStart = false;
+  void open() {
+    final lifecycle = activeLifecycle;
+    if (lifecycle == null) {
+      openOnStart = true;
+    } else {
+      unawaited(lifecycle.open());
+    }
+  }
+
+  final ready = Completer<DesktopLifecycle>();
+  if (native != null) {
+    unawaited(native.startTrace(lifetime.profile));
+    // Claim as soon as the profile is locked, independently of Explorer.
+    unawaited(session.claimActivation(lifetime.profile.path, open));
+    native.onCloseRequested = () {
+      final lifecycle = activeLifecycle;
+      if (lifecycle == null) {
+        native.record('close_no_handler');
+      } else {
+        unawaited(lifecycle.closeRequested());
+      }
+    };
+    native.onSessionEnd = () async =>
+        (await ready.future).quit(source: DesktopQuitSource.session);
+  }
   final tray = await session.startTray(
-    onOpen: () => unawaited(lifecycle.open()),
+    onOpen: open,
     onTogglePause: () => controller.setPaused(!controller.paused),
-    onQuit: () => unawaited(lifecycle.quit()),
+    onQuit: () => unawaited(
+      ready.future.then(
+        (lifecycle) => lifecycle.quit(source: DesktopQuitSource.tray),
+      ),
+    ),
   );
-  lifecycle = DesktopLifecycle(
-    window: session.window(),
+  final lifecycle = DesktopLifecycle(
+    window: window,
     stopSync: controller.stop,
     tray: tray,
-    onShown: controller.windowShown,
+    onShown: () {
+      timing.record('windowShown');
+      controller.windowShown();
+    },
+    onHidden: controller.foregroundLeft,
     notices: notices,
     background: background,
+    hideToTray: native?.hideToTray,
+    requireCloseHandler: native != null,
+    record: native?.record,
   );
-  if (tray != null) {
-    await session.claimActivation(
-      lifetime.profile.path,
-      () => unawaited(lifecycle.open()),
-    );
+  activeLifecycle = lifecycle;
+  ready.complete(lifecycle);
+  if (native?.endingSession ?? false) return;
+  if (native == null && tray != null) {
+    await session.claimActivation(lifetime.profile.path, open);
   }
   controller.addListener(
     () =>
@@ -172,7 +222,11 @@ Future<void> desktopMain(List<String> arguments) async {
     if (!Platform.isWindows) ProcessSignal.sigterm,
     ProcessSignal.sigint,
   ]) {
-    _keepAlive.add(signal.watch().listen((_) => unawaited(lifecycle.quit())));
+    _keepAlive.add(
+      signal.watch().listen(
+        (_) => unawaited(lifecycle.quit(source: DesktopQuitSource.signal)),
+      ),
+    );
   }
   // Spec #37: a manager-launched build updates itself through its manager.
   final selfUpdate = managerCommand == null
@@ -191,10 +245,35 @@ Future<void> desktopMain(List<String> arguments) async {
               return null;
             }
           },
-          quit: lifecycle.quit,
+          quit: () => lifecycle.quit(source: DesktopQuitSource.update),
+          recordLifecycle: native?.record,
           blocker: () => controllerUpdateBlocker(controller),
           busySignal: controller,
         );
+  var firstScreen = true;
+  var framePending = false;
+  SyncStatus? lastVisibleStatus;
+  void captureVisibleFrame() {
+    if (!lifecycle.visible || framePending) return;
+    framePending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      framePending = false;
+      if (!lifecycle.visible) return;
+      if (firstScreen) {
+        timing.record('firstScreen');
+        firstScreen = false;
+      }
+      final status = controller.status;
+      if (status != lastVisibleStatus) {
+        timing.record('visibleStatus', {'status': status.name});
+        lastVisibleStatus = status;
+      }
+    });
+  }
+
+  lifecycle.addListener(captureVisibleFrame);
+  controller.addListener(captureVisibleFrame);
+  captureVisibleFrame();
   runApp(
     CloudApp(
       controller: controller,
@@ -204,9 +283,13 @@ Future<void> desktopMain(List<String> arguments) async {
           ? null
           : adapters.managerAutostart(managerCommand),
       updater: updater,
+      exportLifecycle: native == null
+          ? null
+          : (destination) => native.exportTrace(lifetime.profile, destination),
     ),
   );
   unawaited(updater?.start());
+  if (background && openOnStart) unawaited(lifecycle.open());
   unawaited(lifecycle.start());
   try {
     await controller.initialize();

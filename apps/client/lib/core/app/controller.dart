@@ -27,6 +27,7 @@ import '../ports/documents.dart';
 import '../ports/root_placement.dart';
 import '../ports/root_location.dart';
 import '../ports/secret_store.dart';
+import '../sync/desktop_timing.dart';
 import '../sync/editor_diagnostic.dart';
 import '../sync/first_sync.dart';
 import '../sync/sync_schedule.dart';
@@ -47,6 +48,8 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
     this.pairingOptions = PairingOptions.desktop,
     this.defaultNetworkPolicy,
     this.androidForeground = false,
+    this.desktopForeground = false,
+    this.desktopTiming,
     this.fetchTimeout = fetchReplyTimeout,
     this.workerEntry = syncWorker,
     this.phoneFolders,
@@ -122,6 +125,8 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
   final SecretStore secrets;
   final DesktopLauncher launcher;
   final bool androidForeground;
+  final bool desktopForeground;
+  final DesktopTiming? desktopTiming;
 
   /// Where this platform allows the root (checked before a root is made).
   final RootLocationPolicy rootLocation;
@@ -440,7 +445,7 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
         ? SyncStatus.paused
         : root == null || rootMovePending
         ? SyncStatus.attention
-        : androidForeground && pairingState == 'paired'
+        : (androidForeground || desktopForeground) && pairingState == 'paired'
         ? SyncStatus.checkingServer
         : status;
     final keyRef = DeviceIdentity(store, secrets).privateKeyRef;
@@ -738,6 +743,12 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
         'settleStaging': placement.stagingInProfile,
         'networkPolicy': defaultNetworkPolicy,
         'androidForeground': androidForeground,
+        'desktopForeground': desktopForeground,
+        if (desktopTiming case final timing?) ...{
+          'timingSession': timing.session,
+          'timingBuild': timing.build,
+          'timingElapsed': timing.elapsed.inMicroseconds,
+        },
         // Without a check (it failed), the folders stay paused.
         if (access != null)
           'phoneFolders':
@@ -782,6 +793,7 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
           'No default application accepted the request.',
         );
       }
+      if (!directory) desktopTiming?.record('editorAccepted');
       if (directory) {
         folderMessage = null;
         notifyListeners();
@@ -792,6 +804,7 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
             ? 'Folder opening is not available on this platform.'
             : 'Could not open the local folder. Make sure it still exists and a default file browser is installed. Storage choices are unchanged.';
       } else {
+        desktopTiming?.record('editorRefused');
         message = 'No desktop application opened the working copy.';
       }
       notifyListeners();
@@ -1472,11 +1485,17 @@ class ClientController extends ChangeNotifier implements DocumentsHost {
     if (action == 'retention' || action == 'delete') {
       validateRelative(path);
     }
+    if (action == 'open' && _input != null) desktopTiming?.record('selection');
+    final selection = desktopForeground && action == 'open'
+        ? entries.where((entry) => entry['path'] == path).firstOrNull
+        : null;
     _input?.send({
       'action': action,
       'path': path,
       'value': value,
       'sessions': sessions,
+      if (selection != null)
+        'selection': [selection['fileId'], selection['etag']],
       // How Open will hand the working copy out (decision #184).
       if (action == 'open') 'providerTracked': launcher.handsOutThroughProvider,
     });

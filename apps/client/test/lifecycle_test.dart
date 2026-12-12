@@ -78,6 +78,9 @@ void main() {
   DesktopLifecycle lifecycle({
     TrayControl? tray,
     bool background = false,
+    bool windows = false,
+    bool freshConsent = false,
+    Future<bool> Function()? hideToTray,
     Duration trayWait = const Duration(milliseconds: 300),
   }) => DesktopLifecycle(
     window: window,
@@ -89,6 +92,9 @@ void main() {
     onShown: () => events.add('shown'),
     notices: LifecycleNotices(profile)..load(),
     background: background,
+    requireCloseHandler: windows,
+    confirmEveryNoTrayClose: freshConsent,
+    hideToTray: hideToTray,
     trayWait: trayWait,
   );
 
@@ -219,6 +225,162 @@ void main() {
       expect(window.calls, ['exit']);
     },
   );
+
+  group('Windows close recovery', () {
+    test(
+      'an absent handler never grants consent, even with a legacy notice',
+      () async {
+        for (final acknowledged in [false, true]) {
+          final notices = LifecycleNotices(profile)..load();
+          if (acknowledged) notices.mark(DesktopLifecycle.closeNotice);
+          final subject = lifecycle(windows: true);
+          await subject.start();
+          await subject.closeRequested();
+          expect(subject.visible, isTrue);
+          expect(window.calls, isEmpty);
+          expect(events, isNot(contains('stop')));
+          final saved = LifecycleNotices(profile)..load();
+          expect(saved[DesktopLifecycle.closeNotice], acknowledged);
+        }
+      },
+    );
+
+    test('an installed handler preserves the legacy one-time rule', () async {
+      (LifecycleNotices(profile)..load()).mark(DesktopLifecycle.closeNotice);
+      final subject = lifecycle(windows: true);
+      subject.confirmQuitWithoutTray = () async =>
+          throw StateError('already asked');
+      await subject.closeRequested();
+      expect(window.calls, ['exit']);
+    });
+
+    test(
+      'fresh confirmation ignores the legacy notice and repeats after cancel',
+      () async {
+        (LifecycleNotices(profile)..load()).mark(DesktopLifecycle.closeNotice);
+        final subject = lifecycle(windows: true, freshConsent: true);
+        var prompts = 0;
+        subject.confirmQuitWithoutTray = () async => ++prompts == 2;
+        await subject.closeRequested();
+        expect(window.calls, isEmpty);
+        await subject.closeRequested();
+        expect(window.calls, ['exit']);
+        expect(prompts, 2);
+      },
+    );
+
+    test('a failed prompt or a handler removed while awaiting it keeps sync running', () async {
+      final subject = lifecycle(windows: true);
+      subject.confirmQuitWithoutTray = () async =>
+          throw StateError('dialog unavailable');
+      await subject.closeRequested();
+      final consent = Completer<bool>();
+      subject.confirmQuitWithoutTray = () => consent.future;
+      final closing = subject.closeRequested();
+      subject.confirmQuitWithoutTray = null;
+      consent.complete(true);
+      await closing;
+      expect(subject.visible, isTrue);
+      expect(window.calls, isEmpty);
+      expect(events, isNot(contains('stop')));
+    });
+
+    test('failed native verification keeps the window visible', () async {
+      final tray = FakeTray();
+      final subject = lifecycle(
+        windows: true,
+        tray: tray,
+        hideToTray: () async {
+          tray.setHost(false);
+          return false;
+        },
+      );
+      var prompts = 0;
+      subject.confirmQuitWithoutTray = () async {
+        prompts++;
+        return false;
+      };
+      await subject.start();
+      await subject.closeRequested();
+      expect(subject.visible, isTrue);
+      expect(prompts, 1);
+      expect(window.calls, isEmpty);
+      expect(events, ['shown']);
+    });
+
+    test(
+      'an affirmative answer hides when the tray recovered during the prompt',
+      () async {
+        final tray = FakeTray(host: false);
+        final subject = lifecycle(
+          windows: true,
+          tray: tray,
+          hideToTray: () async {
+            if (!tray.hostAvailable) return false;
+            await window.hide();
+            return true;
+          },
+        );
+        final consent = Completer<bool>();
+        final promptShown = Completer<void>();
+        var prompts = 0;
+        subject.confirmQuitWithoutTray = () {
+          prompts++;
+          if (!promptShown.isCompleted) promptShown.complete();
+          return consent.future;
+        };
+        await subject.start();
+        final closing = subject.closeRequested();
+        await promptShown.future;
+        tray.setHost(true);
+        await subject.closeRequested();
+        consent.complete(true);
+        await closing;
+        expect(prompts, 1);
+        expect(window.calls, ['hide']);
+        expect(subject.visible, isFalse);
+        expect(events, ['shown']);
+      },
+    );
+
+    test(
+      'the runner rechecks recovery even before the tray event arrives',
+      () async {
+        final tray = FakeTray(host: false);
+        final consent = Completer<bool>();
+        var attempts = 0;
+        final subject = lifecycle(
+          windows: true,
+          tray: tray,
+          hideToTray: () async {
+            if (++attempts == 1) return false;
+            await window.hide();
+            return true;
+          },
+        )..confirmQuitWithoutTray = () => consent.future;
+        await subject.start();
+        final closing = subject.closeRequested();
+        consent.complete(true);
+        await closing;
+        expect(attempts, 2);
+        expect(window.calls, ['hide', 'show']);
+        expect(events, isNot(contains('stop')));
+      },
+    );
+
+    test('Open supersedes a pending no-tray close', () async {
+      final consent = Completer<bool>();
+      final subject = lifecycle(windows: true)
+        ..confirmQuitWithoutTray = () => consent.future;
+      final closing = subject.closeRequested();
+      await subject.open();
+      consent.complete(true);
+      await closing;
+      expect(subject.visible, isTrue);
+      expect(window.calls, ['show']);
+      expect(events, ['shown']);
+    });
+  });
 
   group('login start (--background)', () {
     test('host already present: stays hidden in the tray', () async {

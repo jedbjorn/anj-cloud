@@ -5,9 +5,9 @@
 // tray and activation channels the Dart WindowsDesktopSession uses, and
 // session end. Channels:
 //
-//   cloud.anj/window  Dart -> runner: show, hide, allowForeground,
+//   cloud.anj/window  Dart -> runner: show, hide, exit, startTrace, trace,
 //                     activateExisting {profile}, claimActivation {profile}
-//                     runner -> Dart: activate, endSession
+//                     runner -> Dart: activate, closeRequested, endSession
 //   cloud.anj/tray    Dart -> runner: start {tooltip}, setState {status,
 //                     paused}, close
 //                     runner -> Dart: open, togglePause, quit, hostChanged
@@ -21,9 +21,12 @@
 #include <string>
 #include <vector>
 
+#include "lifecycle_trace.h"
+
 class DesktopIntegration {
  public:
-  DesktopIntegration(flutter::FlutterEngine* engine, HWND window);
+  DesktopIntegration(flutter::FlutterEngine* engine, HWND window,
+                     bool background, LifecycleTrace& trace);
   ~DesktopIntegration();
 
   // Window messages the runner handles before Flutter does; a value means
@@ -44,18 +47,30 @@ class DesktopIntegration {
   void HandleTrayCall(const flutter::MethodCall<flutter::EncodableValue>& call,
                       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   bool AddTrayIcon();
-  void RemoveTrayIcon();
+  bool ModifyTrayIcon();
+  void SetTrayAvailable(bool available);
+  bool RegisterTrayIcon();
+  void TrayIconLost();
+  void ScheduleRetry();
+  void StopTray();
   void ShowTrayMenu();
   void SendTrayEvent(const char* method, bool value = false, bool has_value = false);
   void ShowWindowForeground();
-  void EndSession();
+  bool EndSession();
 
   HWND window_;
+  LifecycleTrace& trace_;
+  bool background_;
   std::unique_ptr<Channel> window_channel_;
   std::unique_ptr<Channel> tray_channel_;
   UINT taskbar_created_ = 0;
   bool tray_wanted_ = false;
   bool tray_added_ = false;
+  bool hidden_for_tray_ = false;
+  bool ending_session_ = false;
+  bool menu_open_ = false;
+  bool exit_requested_ = false;
+  UINT retry_delay_ = 250;
   bool paused_ = false;
   std::wstring tooltip_ = L"AnJ Cloud";
   std::wstring status_ = L"AnJ Cloud";

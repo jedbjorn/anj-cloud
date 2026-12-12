@@ -1,0 +1,39 @@
+name: Install the release Flutter SDK
+description: Install and verify the pinned Flutter and Dart SDK for the release runner.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        version=3.47.9
+        case "$(uname -s):$(uname -m)" in
+          Linux:x86_64)
+            archive="stable/linux/flutter_linux_${version}-stable.tar.xz"
+            sha256=25ed8c3c29d51a7353f2a944310b478af8214920639524b19c50a19e6c044c5a
+            ;;
+          Darwin:arm64)
+            archive="stable/macos/flutter_macos_arm64_${version}-stable.zip"
+            sha256=6545b85938745dc5070e9faf2adf70233c1811009d87fe6d27bfcda5a04b7698
+            ;;
+          *) echo "Unsupported release build runner" >&2; exit 1 ;;
+        esac
+        download="$RUNNER_TEMP/${archive##*/}"
+        curl -fsSL --retry 3 "https://storage.googleapis.com/flutter_infra_release/releases/$archive" -o "$download"
+        printf '%s  %s\n' "$sha256" "$download" | shasum -a 256 -c -
+        case "$download" in
+          *.tar.xz) tar -xJf "$download" -C "$RUNNER_TEMP" ;;
+          *.zip) unzip -q "$download" -d "$RUNNER_TEMP" ;;
+        esac
+        rm "$download"
+        sdk="$RUNNER_TEMP/flutter"
+        git config --global --add safe.directory "$sdk"
+        "$sdk/bin/flutter" --suppress-analytics --version --machine | python3 -c '
+        import json, sys
+        sdk = json.load(sys.stdin)
+        if sdk.get("frameworkVersion") != "3.47.9" or sdk.get("dartSdkVersion", "").split()[:1] != ["3.13.7"]:
+            sys.exit("Flutter or Dart version mismatch")
+        '
+        echo "FLUTTER_SDK=$sdk" >> "$GITHUB_ENV"
+        echo "$sdk/bin" >> "$GITHUB_PATH"

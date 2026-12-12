@@ -106,10 +106,10 @@ class _Tree {
         '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>';
   }
 
-  String listing(String path) =>
+  String listing(String path, {bool depthZero = false}) =>
       '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
       '${_response(path)}'
-      '${kinds.keys.where((k) => k.isNotEmpty && k != path && _parent(k) == path).map(_response).join()}'
+      '${depthZero ? '' : kinds.keys.where((k) => k.isNotEmpty && k != path && _parent(k) == path).map(_response).join()}'
       '</d:multistatus>';
 }
 
@@ -138,6 +138,9 @@ void main() {
 
   /// Called on each PROPFIND before it is answered.
   void Function(String path)? onPropfind;
+  Future<void> Function(String path)? beforeFolderReply;
+  int? selectedStatus;
+  final selectedReads = <String>[];
   late DavCloud api;
   final propfinds = <String>[];
 
@@ -178,16 +181,19 @@ void main() {
   });
   tearDownAll(() => fixture.deleteSync(recursive: true));
 
-  DavCloud connect({bool pruneShares = false, DavListingCache? listingCache}) =>
-      DavCloud(
-        Uri.parse('https://127.0.0.1:${server.port}'),
-        SecurityContext(withTrustedRoots: false)
-          ..setTrustedCertificates(ca.path),
-        monotonic: () => now,
-        wallClock: () => wall,
-        pruneShares: pruneShares,
-        listingCache: listingCache,
-      );
+  DavCloud connect({
+    bool pruneShares = false,
+    DavListingCache? listingCache,
+    bool desktop = false,
+  }) => DavCloud(
+    Uri.parse('https://127.0.0.1:${server.port}'),
+    SecurityContext(withTrustedRoots: false)..setTrustedCertificates(ca.path),
+    monotonic: () => now,
+    wallClock: () => wall,
+    pruneShares: pruneShares,
+    listingCache: listingCache,
+    desktopListing: desktop,
+  );
 
   Future<void> stallBody(HttpResponse response, int status) async {
     response.statusCode = status;
@@ -249,7 +255,13 @@ void main() {
       } else if (request.method == 'PROPFIND' && route.startsWith('/dav/')) {
         final path = Uri.decodeFull(route.substring(5))
             .replaceAll(RegExp(r'/$'), '');
-        propfinds.add(path);
+        final selected = request.headers.value('depth') == '0';
+        if (selected) {
+          selectedReads.add(path);
+        } else {
+          propfinds.add(path);
+          await beforeFolderReply?.call(path);
+        }
         if (path.isEmpty && stallRootErrorBody) {
           stallRootErrorBody = false;
           await stallBody(response, 503);
@@ -258,11 +270,14 @@ void main() {
         onPropfind?.call(path);
         if (failing.remove(path) case final status?) {
           response.statusCode = status;
-        } else if (tree.kinds[path] != ItemKind.directory) {
+        } else if (selected && selectedStatus != null) {
+          response.statusCode = selectedStatus!;
+        } else if (tree.kinds[path] == null ||
+            (!selected && tree.kinds[path] != ItemKind.directory)) {
           response.statusCode = 404;
         } else {
           response.statusCode = 207;
-          response.write(tree.listing(path));
+          response.write(tree.listing(path, depthZero: selected));
         }
       } else if (route == '/v1/files/added') {
         response.statusCode = 404;
@@ -324,6 +339,9 @@ void main() {
     fileReads = 0;
     interruptedDownload = null;
     onPropfind = null;
+    beforeFolderReply = null;
+    selectedStatus = null;
+    selectedReads.clear();
     server = await serve();
     api = connect();
   });
@@ -378,6 +396,352 @@ void main() {
 
   int folderCount() =>
       tree.kinds.values.where((k) => k == ItemKind.directory).length;
+
+  Manifest desktopProfile(Directory directory) => Manifest(directory)
+    ..setSetting('server', api.origin.origin)
+    ..setSetting('accountUid', 'fixture-account')
+    ..setSetting('deviceId', 'fixture-device');
+
+  void desktopConnect(Manifest profile) {
+    api.close();
+    api = connect(listingCache: DavListingCache(profile), desktop: true);
+  }
+
+  test(
+    'desktop restart reuses the full-size generation and changed branch',
+    () async {
+      final directory = fixture.createTempSync('desktop-restart-');
+      tree.permissions[''] = 'GCK';
+      const folders = 30;
+      const subfolders = 76;
+      for (var top = 0; top < folders; top++) {
+        tree.folder('A$top', permission: 'GCK');
+        for (var sub = 0; sub < subfolders; sub++) {
+          final path = 'A$top/B$sub';
+          tree.folder(path, permission: 'GCK');
+          for (
+            var file = 0;
+            file < (sub < 71 || (sub == 71 && top < 5) ? 3 : 2);
+            file++
+          ) {
+            final name = '$path/f$file.txt';
+            tree.file(name);
+            tree.permissions[name] = 'GW';
+          }
+        }
+      }
+      const payload = 'davListingTreeV1';
+      var profile = desktopProfile(directory);
+      desktopConnect(profile);
+      try {
+        final baseline = await listsLikeAFullWalkWith();
+        expect(propfinds, hasLength(2311));
+        expect(
+          baseline.values.where((item) => item.kind == ItemKind.file),
+          hasLength(6695),
+        );
+        final payloadBefore = profile.setting(payload);
+        expect(payloadBefore, isNotNull);
+        for (var start = 0; start < 6; start++) {
+          if (start != 0) {
+            api.close();
+            profile.close();
+            profile = desktopProfile(directory);
+            desktopConnect(profile);
+          }
+          propfinds.clear();
+          final reads = (incomingReads, outgoingReads);
+          final rows = profile.rowsPersisted;
+          await api.checkRoot(
+            stillWanted: () => true,
+            selectedRead: () => null,
+          );
+          final reopened = await listsLikeAFullWalkWith();
+          expect(propfinds, ['']);
+          expect((incomingReads - reads.$1, outgoingReads - reads.$2), (1, 1));
+          expect(profile.setting(payload), payloadBefore);
+          expect(profile.rowsPersisted - rows, lessThanOrEqualTo(1));
+          expect(
+            reopened.map((path, item) => MapEntry(path, item.permissions)),
+            baseline.map((path, item) => MapEntry(path, item.permissions)),
+          );
+        }
+        tree.file('A0/B0/f0.txt');
+        propfinds.clear();
+        await listsLikeAFullWalk();
+        expect(propfinds, ['', 'A0', 'A0/B0']);
+        expect(fileReads, 0);
+      } finally {
+        api.close();
+        profile.close();
+      }
+    },
+    timeout: const Timeout(Duration(seconds: 60)),
+  );
+
+  test(
+    'desktop rejects mixed folder responses and revalidates the root identity',
+    () async {
+      final profile = desktopProfile(fixture.createTempSync('desktop-trust-'));
+      addTearDown(profile.close);
+      desktopConnect(profile);
+      tree.permissions[''] = 'GCK';
+      tree.folder('A', permission: 'GCK');
+      tree.folder('A/B', permission: 'GCK');
+      tree.file('A/B/f.txt');
+      await listsLikeAFullWalk();
+      tree.file('A/B/f.txt');
+      onPropfind = (path) {
+        if (path == 'A/B') tree.file('A/B/added.txt');
+      };
+      await expectLater(api.snapshot(), throwsA(isA<CloudFailure>()));
+      expect(profile.setting('davListingAnchorV1'), isNull);
+      onPropfind = null;
+      propfinds.clear();
+      await listsLikeAFullWalk();
+      expect(propfinds, ['', 'A', 'A/B']);
+
+      tree.ids[''] = 9999;
+      propfinds.clear();
+      await listsLikeAFullWalk();
+      expect(propfinds, ['', 'A', 'A/B']);
+    },
+  );
+
+  test(
+    'desktop opens one verified file while an audit request is blocked',
+    () async {
+      final directory = fixture.createTempSync('desktop-open-');
+      final profile = desktopProfile(Directory('${directory.path}/profile'));
+      desktopConnect(profile);
+      tree.permissions[''] = 'GCK';
+      tree.folder('Documents', permission: 'GCK');
+      tree.folder('Music', permission: 'GCK');
+      tree.folder('Videos', permission: 'GCK');
+      const path = 'Documents/fixture.txt';
+      tree.file(path);
+      tree.permissions[path] = 'GW';
+      profile.entries[path] = Entry(path, ItemKind.file)
+        ..etag = tree.etags[path]
+        ..fileId = tree.ids[path]
+        ..status = 'cloud-only';
+      const resident = 'Documents/resident.txt';
+      tree.file(resident);
+      tree.permissions[resident] = 'GW';
+      profile.entries[resident] = Entry(resident, ItemKind.file)
+        ..etag = tree.etags[resident]
+        ..fileId = 9999
+        ..expectedPresent = true;
+      profile.save();
+      final treeRoot = RootTree.setup(
+        directory.path,
+        'desktop',
+        NativeRootFs(),
+      );
+      final local = File('${treeRoot.root.path}/$resident');
+      local.parent.createSync(recursive: true);
+      local.writeAsStringSync('resident edit');
+      final engine = SyncEngine(profile, treeRoot, api);
+      final input = StreamController<Object?>();
+      final waiting = Completer<void>();
+      final release = Completer<void>();
+      final opened = Completer<String>();
+      final rejected = Completer<void>();
+      final replaced = Completer<void>();
+      final blockedAfterPause = Completer<void>();
+      final states = <String>[];
+      beforeFolderReply = (path) async {
+        if (path != 'Videos' || waiting.isCompleted) return;
+        waiting.complete();
+        await release.future;
+      };
+      final loop = WorkerLoop(
+        engine,
+        (event) {
+          final message = event as Map;
+          if (message['status'] case final String status) states.add(status);
+          if (message['event'] == 'open') {
+            opened.complete(message['path'] as String);
+          }
+          if (message['event'] == 'openNotice' &&
+              (message['message'] as String?)?.contains('Access denied') ==
+                  true) {
+            rejected.complete();
+          }
+          if (message['event'] == 'openNotice' &&
+              (message['message'] as String?)?.contains('identity') == true) {
+            replaced.complete();
+          }
+          if (message['event'] == 'openNotice' &&
+              (message['message'] as String?)?.contains('Resume sync') ==
+                  true) {
+            blockedAfterPause.complete();
+          }
+        },
+        desktopForeground: true,
+        foregroundReads: () => api,
+      );
+      final run = loop.run(input.stream);
+      try {
+        await waiting.future.timeout(const Duration(seconds: 5));
+        expect(
+          states,
+          containsAllInOrder(['checkingServer', 'checkingChanges']),
+        );
+        expect(states, isNot(contains('upToDate')));
+        selectedStatus = 403;
+        input.add({'action': 'open', 'path': path});
+        await rejected.future.timeout(const Duration(seconds: 2));
+        expect(fileReads, 0);
+        expect(opened.isCompleted, isFalse);
+        selectedStatus = null;
+        input.add({'action': 'open', 'path': resident});
+        await replaced.future.timeout(const Duration(seconds: 2));
+        expect(local.readAsStringSync(), 'resident edit');
+        expect(opened.isCompleted, isFalse);
+        input.add({'action': 'open', 'path': path});
+        input.add({'action': 'open', 'path': path});
+        final copy = await opened.future.timeout(const Duration(seconds: 2));
+        expect(File(copy).readAsStringSync(), 'fixture');
+        expect(fileReads, 1);
+        expect(selectedReads, [path, resident, path, path]);
+        expect(states, isNot(contains('upToDate')));
+        input.add({'action': 'pause'});
+        input.add({'action': 'open', 'path': resident});
+        await blockedAfterPause.future.timeout(const Duration(seconds: 2));
+        expect(selectedReads, [path, resident, path, path]);
+        expect(local.readAsStringSync(), 'resident edit');
+      } finally {
+        release.complete();
+        input.add({'action': 'stop'});
+        await run;
+        await input.close();
+      }
+    },
+  );
+
+  for (final paused in [true, false]) {
+    final mode = paused ? 'paused' : 'offline';
+    test(
+      'a $mode desktop can open its local file without sync traffic',
+      () async {
+        final directory = fixture.createTempSync('desktop-paused-');
+        final profile = desktopProfile(Directory('${directory.path}/profile'));
+        desktopConnect(profile);
+        if (paused) {
+          profile.setSetting('paused', '1');
+        } else {
+          failing[''] = 503;
+        }
+        const local = 'local.txt';
+        const cloud = 'cloud.txt';
+        final root = RootTree.setup(directory.path, 'desktop', NativeRootFs());
+        File('${root.root.path}/$local').writeAsStringSync('local edit');
+        profile.entries[local] = Entry(local, ItemKind.file)
+          ..expectedPresent = true
+          ..etag = '"old"'
+          ..fileId = 12;
+        profile.entries[cloud] = Entry(cloud, ItemKind.file)
+          ..expectedPresent = false
+          ..etag = '"cloud"'
+          ..fileId = 13;
+        profile.save();
+        final engine = SyncEngine(profile, root, api);
+        final input = StreamController<Object?>();
+        final open = Completer<String>();
+        final refused = Completer<void>();
+        final ready = Completer<void>();
+        final loop = WorkerLoop(
+          engine,
+          (event) {
+            final message = event as Map;
+            if (message['status'] == mode && !ready.isCompleted) {
+              ready.complete();
+            }
+            if (message['event'] == 'open') {
+              open.complete(message['path'] as String);
+            }
+            if (message['event'] == 'openNotice' &&
+                (message['message'] as String?)?.contains('Resume sync') ==
+                    true) {
+              refused.complete();
+            }
+          },
+          desktopForeground: true,
+          foregroundReads: () => api,
+        );
+        final run = loop.run(input.stream);
+        try {
+          await ready.future.timeout(const Duration(seconds: 5));
+          input.add({'action': 'open', 'path': local});
+          final copy = await open.future.timeout(const Duration(seconds: 5));
+          expect(File(copy).readAsStringSync(), 'local edit');
+
+          if (paused) {
+            input.add({'action': 'visible'});
+            input.add({'action': 'open', 'path': cloud});
+            await refused.future.timeout(const Duration(seconds: 5));
+          }
+          expect(propfinds, paused ? <String>[] : ['']);
+          expect(selectedReads, isEmpty);
+          expect(incomingReads + outgoingReads + fileReads, 0);
+        } finally {
+          input.add({'action': 'stop'});
+          await run;
+          await input.close();
+        }
+      },
+    );
+  }
+
+  test(
+    'a desktop ignores an authenticated root that arrives after pause',
+    () async {
+      final directory = fixture.createTempSync('desktop-old-root-');
+      final profile = desktopProfile(Directory('${directory.path}/profile'));
+      desktopConnect(profile);
+      tree.permissions[''] = 'GCK';
+      final root = RootTree.setup(directory.path, 'desktop', NativeRootFs());
+      final engine = SyncEngine(profile, root, api);
+      final input = StreamController<Object?>();
+      final sent = Completer<void>();
+      final release = Completer<void>();
+      final paused = Completer<void>();
+      final states = <String>[];
+      beforeFolderReply = (path) async {
+        if (path.isNotEmpty || sent.isCompleted) return;
+        sent.complete();
+        await release.future;
+      };
+      final loop = WorkerLoop(
+        engine,
+        (event) {
+          final message = event as Map;
+          if (message['status'] case final String status) {
+            states.add(status);
+            if (status == 'paused' && !paused.isCompleted) paused.complete();
+          }
+        },
+        desktopForeground: true,
+        foregroundReads: () => api,
+      );
+      final run = loop.run(input.stream);
+      try {
+        await sent.future.timeout(const Duration(seconds: 5));
+        input.add({'action': 'pause'});
+        await paused.future.timeout(const Duration(seconds: 5));
+      } finally {
+        release.complete();
+        input.add({'action': 'stop'});
+        await run;
+        await input.close();
+      }
+      expect(states, containsAllInOrder(['checkingServer', 'paused']));
+      expect(states, isNot(contains('checkingChanges')));
+      expect(propfinds, ['']);
+      expect(incomingReads + outgoingReads + fileReads, 0);
+    },
+  );
 
   test('saving a refreshed listing keeps the normal idle interval', () async {
     final directory = Directory.systemTemp.createTempSync('anj-listing-idle-');

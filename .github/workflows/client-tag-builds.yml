@@ -1,0 +1,126 @@
+name: Client tag builds
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_SUPPRESS_ANALYTICS: 'true'
+  DART_SUPPRESS_ANALYTICS: 'true'
+
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    if: github.repository == 'jedbjorn/anj-cloud' && github.event.repository.private == false && github.event.created && github.event.deleted == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+          - target: macos-arm64
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    environment: signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Check the release tag and desktop verification key
+        id: tag
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          ANJ_RELEASE_PUBLIC_KEY: ${{ vars.ANJ_RELEASE_PUBLIC_KEY }}
+        run: python3 tool/client_tag_build.py "$RELEASE_TARGET" prepare
+      - uses: ./.github/actions/install-release-flutter
+      - name: Package Linux x86_64
+        if: matrix.target == 'linux-x86_64'
+        env:
+          ANJ_RELEASE_PUBLIC_KEY: ${{ vars.ANJ_RELEASE_PUBLIC_KEY }}
+        run: python3 apps/client/tool/package_linux.py --public-release "$RUNNER_TEMP/package"
+      - name: Package macOS arm64
+        if: matrix.target == 'macos-arm64'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
+          RELEASE_CODE: ${{ steps.tag.outputs.version_code }}
+        run: |
+          xcodebuild -version
+          flutter config --enable-macos-arm64-only
+          zsh apps/client/tool/macos/package_release.sh "$RUNNER_TEMP/package" \
+            --git-source --version-code "$RELEASE_CODE" --version "$RELEASE_VERSION"
+      - name: Verify the archive and record its lineage
+        id: artifact
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          ANJ_RELEASE_PUBLIC_KEY: ${{ vars.ANJ_RELEASE_PUBLIC_KEY }}
+        run: python3 tool/client_tag_build.py "$RELEASE_TARGET" verify "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anj-cloud-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.artifact.outputs.artifact }}
+            ${{ steps.artifact.outputs.checksum }}
+            ${{ steps.artifact.outputs.receipt }}
+          if-no-files-found: error
+          compression-level: 0
+
+  android:
+    name: android-arm64
+    if: github.repository == 'jedbjorn/anj-cloud' && github.event.repository.private == false && github.event.created && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Check the release tag
+        id: tag
+        run: python3 tool/client_tag_build.py android-arm64 prepare
+      - uses: ./.github/actions/install-release-flutter
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK packages
+        run: sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - name: Build an unsigned Android arm64 APK
+        working-directory: apps/client
+        env:
+          ANJ_PUBLIC_ANDROID_RELEASE: '1'
+          ANJ_SOURCE_HEAD: ${{ steps.tag.outputs.source_head }}
+          RELEASE_VERSION: ${{ steps.tag.outputs.version }}
+          RELEASE_CODE: ${{ steps.tag.outputs.version_code }}
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter pub get --enforce-lockfile
+          flutter build apk --release --no-pub --target-platform android-arm64 \
+            --build-number "$RELEASE_CODE" --build-name "$RELEASE_VERSION"
+      - name: Verify the APK and record its lineage
+        id: artifact
+        run: python3 tool/client_tag_build.py android-arm64 verify "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anj-cloud-android-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.artifact.outputs.artifact }}
+            ${{ steps.artifact.outputs.checksum }}
+            ${{ steps.artifact.outputs.receipt }}
+          if-no-files-found: error
+          compression-level: 0

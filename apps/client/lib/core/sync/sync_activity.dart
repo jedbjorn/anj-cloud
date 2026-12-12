@@ -46,13 +46,40 @@ class SyncActivity {
     if (visible) _changed();
   }
 
-  Future<T> transfer<T>(String path, Future<T> Function() run) async {
+  int _uploads = 0;
+  int _downloads = 0;
+  int _transferMicros = 0;
+  int _transferErrors = 0;
+
+  ({int uploads, int downloads, int micros, int errors}) get transferMetrics =>
+      (
+        uploads: _uploads,
+        downloads: _downloads,
+        micros: _transferMicros,
+        errors: _transferErrors,
+      );
+
+  Future<T> transfer<T>(
+    String path,
+    Future<T> Function() run, {
+    bool upload = false,
+  }) async {
+    final watch = Stopwatch()..start();
+    if (upload) {
+      _uploads++;
+    } else {
+      _downloads++;
+    }
     final count = _inFlight[path] ?? 0;
     _inFlight[path] = count + 1;
     if (count == 0 && !_planned.contains(path)) _changed();
     try {
       return await run();
+    } catch (_) {
+      _transferErrors++;
+      rethrow;
     } finally {
+      _transferMicros += watch.elapsedMicroseconds;
       final left = _inFlight[path]! - 1;
       if (left == 0) {
         _inFlight.remove(path);
@@ -80,10 +107,18 @@ class ActivityCloud
   Future<List<RemoteItem>> snapshot() => inner.snapshot();
   @override
   Future<void> download(String path, File target, {required String etag}) =>
-      activity.transfer(path, () => inner.download(path, target, etag: etag));
+      activity.transfer(
+        path,
+        () => inner.download(path, target, etag: etag),
+        upload: false,
+      );
   @override
   Future<String> upload(String path, File source, {required String? etag}) =>
-      activity.transfer(path, () => inner.upload(path, source, etag: etag));
+      activity.transfer(
+        path,
+        () => inner.upload(path, source, etag: etag),
+        upload: true,
+      );
   @override
   bool get lastUploadReadBack => inner.lastUploadReadBack;
   @override

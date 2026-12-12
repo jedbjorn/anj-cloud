@@ -14,6 +14,7 @@ import '../gateway/fetch_api.dart';
 import '../gateway/admin_api.dart';
 import '../gateway/releases_api.dart';
 import 'documents_ops.dart';
+import 'desktop_timing.dart';
 import 'editor_diagnostic.dart';
 import 'entry_projection.dart';
 import '../ports/documents_filesystem.dart';
@@ -41,6 +42,18 @@ const rootCheckMessage = 'Checking folder after update…';
 /// UI plugin operations (keyring, dialogs and desktop open) stay on the UI isolate.
 Future<void> syncWorker(Map<String, Object?> initial) async {
   final output = initial['output'] as SendPort;
+  final timing = initial['timingSession'] is String
+      ? DesktopTiming(
+          Directory(initial['profile'] as String),
+          session: initial['timingSession'] as String,
+          build: initial['timingBuild'] as String,
+          source: 'worker',
+          elapsedBeforeStart: Duration(
+            microseconds: initial['timingElapsed'] as int,
+          ),
+        )
+      : null;
+  timing?.record('workerStarted');
   final input = ReceivePort();
   // Android's phone folders (spec #52): the root filesystem maps Music,
   // Videos and Documents into shared storage.
@@ -50,7 +63,10 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
   final native = platformAdapters().rootFilesystem(
     initial['nativeLibrary'] as String?,
   );
-  final manifest = Manifest(Directory(initial['profile'] as String));
+  final manifest = Manifest(
+    Directory(initial['profile'] as String),
+    measureWrites: timing != null,
+  );
   final root = manifest.setting('root');
   final staging = manifest.setting('staging');
   if (root == null || staging == null) {
@@ -146,12 +162,16 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
   CloudApi cloud = const DisconnectedCloud();
   RenewableCloud? renewable;
   CertificateRenewal? renewal;
+  late final WorkerLoop loop;
   final androidForeground = initial['androidForeground'] == true;
+  final desktopForeground = initial['desktopForeground'] == true;
   if (initial['privateKey'] != null &&
       manifest.setting('certificate') != null &&
       manifest.setting('accountUid') != null) {
     final pickup = CertificatePickup(manifest, initial['privateKey'] as String);
-    final listingCache = androidForeground ? DavListingCache(manifest) : null;
+    final listingCache = androidForeground || desktopForeground
+        ? DavListingCache(manifest)
+        : null;
     // The shipped gateway serializes every mutation and checks a fresh
     // concrete collection ETag. Qualified against the real two-profile fixture.
     DavCloud connect(String certificate) => DavCloud(
@@ -159,6 +179,7 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
       pickup.context(certificate),
       folderDeletionQualified: true,
       listingCache: listingCache,
+      desktopListing: desktopForeground,
       // The last advertised upload limit, known before the first response
       // (spec #61): Add files right after launch accepts what the server does.
       uploadLimit: int.tryParse(manifest.setting(uploadLimitSetting) ?? ''),
@@ -177,7 +198,10 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
       expires:
           DateTime.tryParse(manifest.setting('certificateExpires') ?? '') ??
           DateTime.now(),
-      onRenewed: (result) => connection.replace(connect(result.certificate)),
+      onRenewed: (result) {
+        connection.replace(connect(result.certificate));
+        if (desktopForeground) loop.replacedConnection();
+      },
       onStatus: (warning, expires) => output.send({
         'event': 'certificate',
         'warning': warning,
@@ -204,9 +228,9 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
   }
   // Local changes arrive as inotify events; without them (or on a network
   // or FUSE root) every pass stat-scans the root, with a status note.
-  await engine.startWatching();
+  if (!desktopForeground) await engine.startWatching();
   final metrics = Platform.environment['ANJ_CLIENT_METRICS'];
-  final loop = WorkerLoop(
+  loop = WorkerLoop(
     engine,
     output.send,
     metrics: metrics == null || metrics.isEmpty ? null : File(metrics),
@@ -226,7 +250,11 @@ Future<void> syncWorker(Map<String, Object?> initial) async {
               .moveLibraryFile(file, destination, parentId, job),
     defaultNetworkPolicy: initial['networkPolicy'] as String?,
     pickupIfDue: renewal?.runIfDue,
-    foregroundReads: androidForeground && renewable != null
+    desktopForeground: desktopForeground,
+    startWatching: desktopForeground ? engine.startWatching : null,
+    timing: timing,
+    foregroundReads:
+        (androidForeground || desktopForeground) && renewable != null
         ? () => renewable!.current as ForegroundReads
         : null,
   );
@@ -335,12 +363,21 @@ class WorkerLoop {
     this.pickupIfDue,
     this.joinedListingAge = const Duration(seconds: 60),
     this.foregroundReads,
+    this.desktopForeground = false,
+    this.startWatching,
+    this.timing,
   }) : schedule = schedule ?? RemoteSchedule() {
     engine.onLocalChange = () {
       if (!_inPass && !_paused) _schedule(interval);
     };
     engine.activity.onChanged = _activityChanged;
-    if (_androidForeground) {
+    if (timing != null) {
+      engine.localVerification = (micros, bytes) => timing!.record(
+        bytes == null ? 'localVerificationStarted' : 'localVerification',
+        {'bytes': ?bytes, 'micros': ?micros},
+      );
+    }
+    if (_foreground) {
       engine.yieldToForeground = _foregroundCheckpoint;
       engine.duringDiscovery = _duringDiscovery;
       engine.discoverSnapshot = _discoverSnapshot;
@@ -381,7 +418,15 @@ class WorkerLoop {
   /// Returns the active transport instance, which stays the same until the
   /// connection is replaced, such as when the device certificate renews.
   final ForegroundReads Function()? foregroundReads;
-  bool get _androidForeground => foregroundReads != null;
+  final bool desktopForeground;
+  final Future<void> Function()? startWatching;
+  final DesktopTiming? timing;
+  bool _watchingStarted = false;
+  bool get _foreground => foregroundReads != null;
+  bool get _androidForeground => _foreground && !desktopForeground;
+  String? _openingPath;
+  bool _desktopAccessDenied = false;
+  final _refusedSelections = <String, (int?, String?)>{};
   SyncStatus _connection = SyncStatus.checkingServer;
   String? _connectionMessage;
   bool _checkingChanges = true;
@@ -514,16 +559,32 @@ class WorkerLoop {
     _checkingChanges = true;
   }
 
+  void replacedConnection() {
+    _restartForegroundCheck();
+    if (!_paused && !_stopping) {
+      schedule.reconnect();
+      _passWanted = true;
+      _wake();
+    }
+  }
+
+  Future<void> _ensureWatching() async {
+    if (_watchingStarted || startWatching == null) return;
+    _watchingStarted = true;
+    await startWatching!();
+  }
+
   void _foregroundReadFailed(Object error) {
     final denied =
         error is CloudFailure && (error.status == 401 || error.status == 403);
+    if (desktopForeground && denied) _desktopAccessDenied = true;
     _connection = denied ? SyncStatus.accessDenied : SyncStatus.offline;
     _connectionMessage = denied ? error.toString() : unreachableMessage(error);
     _emitForegroundStatus();
   }
 
   SyncStatus get _status {
-    if (_androidForeground && !_paused) {
+    if (_foreground && !_paused) {
       if (_connection == SyncStatus.accessDenied ||
           _connection == SyncStatus.offline) {
         return _connection;
@@ -533,13 +594,13 @@ class WorkerLoop {
     }
     final status = deriveStatus(
       paused: _paused,
-      offline: !_androidForeground && (schedule.offline || _connecting),
+      offline: !_foreground && (schedule.offline || _connecting),
       unpaired: unpaired,
       message: engine.message,
       entries: engine.manifest.entries.values,
       operations: engine.manifest.operations.values,
     );
-    if (_androidForeground &&
+    if (_foreground &&
         _checkingChanges &&
         (status == SyncStatus.syncing || status == SyncStatus.upToDate)) {
       return SyncStatus.checkingChanges;
@@ -547,7 +608,7 @@ class WorkerLoop {
     return status;
   }
 
-  String _statusMessage(SyncStatus status) => _androidForeground && !_paused
+  String _statusMessage(SyncStatus status) => _foreground && !_paused
       ? _connectionMessage ??
             (status == SyncStatus.checkingServer
                 ? startingMessage
@@ -579,7 +640,10 @@ class WorkerLoop {
   }
 
   void _foregroundReadSucceeded() {
-    if (_connection != SyncStatus.checkingChanges || _passVerifies) {
+    _desktopAccessDenied = false;
+    if (_connection != SyncStatus.checkingChanges ||
+        _passVerifies ||
+        (desktopForeground && _passLists)) {
       _checkingChanges = true;
     }
     _connection = SyncStatus.checkingChanges;
@@ -608,8 +672,13 @@ class WorkerLoop {
 
   Future<List<RemoteItem>> _discoverSnapshot() async {
     final reads = foregroundReads!();
+    final watch = Stopwatch()..start();
+    var complete = false;
+    timing?.record('listingStarted');
     reads.guardListing(
-      stillWanted: _passCurrent,
+      stillWanted: () =>
+          _passCurrent() &&
+          (!desktopForeground || identical(reads, foregroundReads!())),
       selectedRead: () => _selectedRead,
     );
     try {
@@ -620,8 +689,16 @@ class WorkerLoop {
           identical(reads, foregroundReads!())) {
         _foregroundReadSucceeded();
       }
+      if (desktopForeground && !identical(reads, foregroundReads!())) {
+        throw const CloudFailure('The server connection changed.');
+      }
+      complete = true;
       return items;
     } finally {
+      timing?.record('listingResult', {
+        'complete': complete,
+        'micros': watch.elapsedMicroseconds,
+      });
       reads.clearCheckedRoot();
     }
   }
@@ -638,7 +715,10 @@ class WorkerLoop {
     'networkPolicy' ||
     'phoneFolders' ||
     'open' => true,
-    'documents' => command['op'] == 'open' || command['op'] == 'closed',
+    'tick' => desktopForeground,
+    'documents' =>
+      _androidForeground &&
+          (command['op'] == 'open' || command['op'] == 'closed'),
     _ => false,
   };
 
@@ -723,7 +803,7 @@ class WorkerLoop {
       try {
         final item = await reads.checkFile(name, etag);
         _checkOpenPolicy();
-        if (current()) _foregroundReadSucceeded();
+        if (_androidForeground && current()) _foregroundReadSucceeded();
         return item;
       } on CloudFailure catch (error) {
         switch (error.status) {
@@ -761,7 +841,15 @@ class WorkerLoop {
         identical(reads, foregroundReads!()) &&
         _foregroundResultCurrent(generation);
     try {
-      return await read(reads, current);
+      final result = await read(reads, current);
+      if (desktopForeground &&
+          (!current() ||
+              _queue.any((command) => command['action'] == 'foregroundLeft'))) {
+        throw const CloudFailure(
+          'Opening this file was interrupted. Try again.',
+        );
+      }
+      return result;
     } catch (error) {
       if ((error is SocketException ||
               error is HttpException ||
@@ -788,27 +876,72 @@ class WorkerLoop {
     final name = p.posix.basename(path);
     _heldOpen = null;
     _openNotice('Opening $name…');
+    timing?.record('selectionStarted');
+    final watch = Stopwatch()..start();
+    var delivered = false;
+    final row = engine.manifest.entries[path];
+    final version = (row?.fileId, row?.etag);
     try {
+      if (desktopForeground && command['selection'] is List) {
+        final selection = command['selection'] as List;
+        if (row == null ||
+            selection[0] != row.fileId ||
+            selection[1] != row.etag) {
+          throw const CloudFailure(
+            'This file changed. Select it again after the library refreshes.',
+            status: 412,
+          );
+        }
+      }
+      // Previously verified, resident files keep ordinary local access
+      // while offline or paused and outside a discovery pass. The live
+      // check remains mandatory for an incoming share or a refused version.
+      final offlineOrIdle =
+          _paused ||
+          _connection == SyncStatus.offline ||
+          (!_checkingChanges && !_discovering);
+      final residentOpen =
+          desktopForeground &&
+          offlineOrIdle &&
+          !_desktopAccessDenied &&
+          _refusedSelections[path] != version &&
+          row?.expectedPresent == true &&
+          row?.permissions?.contains('S') != true &&
+          !engine.inIncomingShare(path) &&
+          !inSharedFolder(path);
       final copy = await engine.openFile(
         path,
         providerTracked: command['providerTracked'] == true,
-        checkRemote: _checkSelectedFile,
-        checkTransferPolicy: _checkOpenPolicy,
-        downloadSelected: _downloadSelectedFile,
+        checkRemote: residentOpen ? null : _checkSelectedFile,
+        checkTransferPolicy: residentOpen ? null : _checkOpenPolicy,
+        downloadSelected: residentOpen ? null : _downloadSelectedFile,
+        verifyPresent: desktopForeground && !residentOpen,
       );
       // The provider resolves the working-copy URI from the projected rows.
       // Publish its ID before the receiver is launched.
-      await emit();
+      if (!desktopForeground) await emit();
       if (!_stopping &&
           !_queue.any((command) => command['action'] == 'foregroundLeft')) {
+        if (desktopForeground && !residentOpen) _refusedSelections.remove(path);
         send({'event': 'open', 'path': copy});
+        delivered = true;
       }
       _openNotice(null);
     } on TransfersHeld catch (error) {
       _heldOpen = command;
       _openNotice('$name: ${error.message}');
     } catch (error) {
+      if (desktopForeground &&
+          error is CloudFailure &&
+          const {401, 403, 404, 412}.contains(error.status)) {
+        _refusedSelections[path] = version;
+      }
       _openNotice('Could not open $name. $error');
+    } finally {
+      timing?.record('selectionResult', {
+        'usable': delivered,
+        'micros': watch.elapsedMicroseconds,
+      });
     }
   }
 
@@ -946,6 +1079,17 @@ class WorkerLoop {
         unawaited(_release(command));
         return;
       }
+      if (desktopForeground &&
+          _foreground &&
+          command['action'] == 'open' &&
+          (_openingPath == command['path'] ||
+              _queue.any(
+                (queued) =>
+                    queued['action'] == 'open' &&
+                    queued['path'] == command['path'],
+              ))) {
+        return;
+      }
       if (command['action'] == 'background' && _inPass) {
         _arrivedDuring[command] = _passSerial;
         _arrivedAt[command] = engine.clockNow;
@@ -959,6 +1103,7 @@ class WorkerLoop {
     // until a state arrives.
     if (!_paused) engine.message = startingMessage;
     await emit(force: true);
+    timing?.record('savedRowsPublished');
     try {
       while (!_stopping) {
         if (_queue.isNotEmpty) {
@@ -1090,10 +1235,20 @@ class WorkerLoop {
     }
     final remote = schedule.policy();
     _passLists = remote == RemotePolicy.always;
-    _discovering = _androidForeground;
+    _discovering = _foreground;
     _lastPassFailed = true;
     final reads = _passLists ? foregroundReads?.call() : null;
     Object? probeError;
+    final dav = foregroundReads?.call();
+    final listing = dav is DavCloud ? dav : null;
+    final priorListing = listing?.listingMetrics;
+    final priorTransfer = engine.activity.transferMetrics;
+    final priorDb = engine.manifest.databaseWriteMicros;
+    final watch = Stopwatch()..start();
+    timing?.record('passStarted', {
+      'pass': _passSerial,
+      'listingDue': _passLists,
+    });
     try {
       if (reads != null) {
         await _foregroundCheckpoint();
@@ -1117,14 +1272,22 @@ class WorkerLoop {
           );
           // An initial or Wi-Fi-only report may have been queued while the
           // root replied without replacing this generation.
-          if (probeCurrent()) _foregroundReadSucceeded();
+          if (probeCurrent()) {
+            _foregroundReadSucceeded();
+            timing?.record('rootReply', {'authenticated': true});
+          }
         } catch (error) {
           if (probeCurrent()) {
             probeError = error;
             _foregroundReadFailed(error);
+            timing?.record('rootReply', {
+              'authenticated': false,
+              'status': _connection.name,
+            });
           }
         }
       }
+      await _ensureWatching();
       if (!_passCurrent()) {
         engine.stopRequested = false;
       } else {
@@ -1147,7 +1310,13 @@ class WorkerLoop {
           listed: engine.remoteListed,
           failed: engine.remoteFailed || probeError != null,
         );
-        if (_androidForeground) {
+        if (schedule.offline) {
+          timing?.record('retry', {
+            'waitMillis': schedule.untilDue.inMilliseconds,
+            'attempts': schedule.failures,
+          });
+        }
+        if (_foreground) {
           if (engine.remoteError case final error?) {
             _foregroundReadFailed(error);
           } else if (pass?.completed == true && engine.remoteListed) {
@@ -1158,6 +1327,32 @@ class WorkerLoop {
     } catch (error) {
       engine.message = 'Pending: $error';
     } finally {
+      if (timing != null) {
+        final counters = engine.activity.transferMetrics;
+        final listingMetrics = listing?.listingMetrics;
+        timing!.record('passCheckpoint', {
+          'pass': _passSerial,
+          'current': _passCurrent(),
+          'listed': !_lastPassFailed && _passCurrent() && engine.remoteListed,
+          'completed':
+              !_lastPassFailed &&
+              _passCurrent() &&
+              engine.lastPass?.completed == true,
+          'micros': watch.elapsedMicroseconds,
+          'dbWriteMicros': engine.manifest.databaseWriteMicros - priorDb,
+          'uploads': counters.uploads - priorTransfer.uploads,
+          'downloads': counters.downloads - priorTransfer.downloads,
+          'transferErrors': counters.errors - priorTransfer.errors,
+          'transferMicros': counters.micros - priorTransfer.micros,
+          if (listingMetrics != null && priorListing != null) ...{
+            'listingReason': listingMetrics.reason,
+            'folderReads': listingMetrics.folders - priorListing.folders,
+            'shareReads': listingMetrics.shares - priorListing.shares,
+            'foldersReused': listingMetrics.reused - priorListing.reused,
+            'listingReadMicros': listingMetrics.micros - priorListing.micros,
+          },
+        });
+      }
       reads?.clearCheckedRoot();
       _inPass = false;
       _discovering = false;
@@ -1215,6 +1410,7 @@ class WorkerLoop {
   Future<void> _observePaused() async {
     _deadline?.cancel();
     try {
+      await _ensureWatching();
       await _applyPhoneFolders();
       final changed = await engine.observePaused();
       engine.message = changed == 0
@@ -1236,7 +1432,7 @@ class WorkerLoop {
     _discovering = false;
     await Future<void>.delayed(Duration.zero);
     // The server answered: the rest of the first pass is ordinary sync.
-    if (!_androidForeground && _connecting && engine.remoteListed) {
+    if (!_foreground && _connecting && engine.remoteListed) {
       _connecting = false;
       await emit();
     }
@@ -1625,13 +1821,17 @@ class WorkerLoop {
       // also leaves the running pass's mutation/interruption signal alone.
       return false;
     }
-    if (_androidForeground && _isForegroundCommand(command)) {
+    if (_foreground && _isForegroundCommand(command)) {
       final opening = command['action'] == 'open' || command['op'] == 'open';
       final done = opening ? Completer<void>() : null;
       _selectedRead = done?.future;
+      if (desktopForeground && opening) {
+        _openingPath = command['path'] as String;
+      }
       try {
         await _handle(command);
       } finally {
+        _openingPath = null;
         _selectedRead = null;
         done?.complete();
       }
@@ -1646,7 +1846,7 @@ class WorkerLoop {
   Future<void> _handle(Map command) async {
     final action = command['action'];
     try {
-      if (!(action == 'open' && _androidForeground) &&
+      if (!(action == 'open' && _foreground) &&
           const {
             'bulk',
             'retention',
@@ -1671,7 +1871,12 @@ class WorkerLoop {
         case 'tick':
           // An explicit retry: held uploads (backoff, size refusals) too.
           engine.uploads.retryAll();
-          if (_androidForeground) _restartForegroundCheck();
+          if (desktopForeground &&
+              _foreground &&
+              (_paused || (_inPass && _passLists && _passCurrent()))) {
+            break;
+          }
+          if (_foreground) _restartForegroundCheck();
           schedule.reconnect();
           _passWanted = true;
         case 'visible':
@@ -1680,6 +1885,10 @@ class WorkerLoop {
           // entry sends 'verify'. The always-on desktop does not (#135).
           // Unreachable, the next retry is seconds away, not minutes.
           final verify = command['verify'] == true;
+          if (desktopForeground && _foreground) {
+            if (_paused || (_inPass && _passLists && _passCurrent())) break;
+            _restartForegroundCheck();
+          }
           if (_androidForeground && verify) {
             if (_paused) break;
             if (_passVerifies) {
@@ -1780,10 +1989,10 @@ class WorkerLoop {
           final disconnected =
               _connection == SyncStatus.offline ||
               (_connection == SyncStatus.checkingServer && schedule.offline);
-          if (_androidForeground && routeChanged) {
+          if (_foreground && routeChanged) {
             foregroundReads!().networkChanged();
           }
-          if (_androidForeground &&
+          if (_foreground &&
               !_paused &&
               (routeChanged ||
                   (validationChanged && (previous != null || disconnected)) ||
@@ -1791,7 +2000,7 @@ class WorkerLoop {
             _restartForegroundCheck();
             schedule.reconnect();
             _passWanted = true;
-          } else if (!_androidForeground &&
+          } else if (!_foreground &&
               online == true &&
               schedule.offline &&
               !_paused) {
@@ -1810,7 +2019,7 @@ class WorkerLoop {
           // Durable before acknowledged; a running pass ends at its next
           // path boundary (see [_between]) and no request follows it.
           engine.manifest.setSetting('paused', '1');
-          if (_androidForeground && !_paused) {
+          if (_foreground && !_paused) {
             _restartForegroundCheck();
             _heldOpen = null;
             _openNotice(null);
@@ -1820,11 +2029,11 @@ class WorkerLoop {
           _setPaused(true);
           _passWanted = true;
         case 'resume':
-          if (_androidForeground && !_paused) break;
+          if (_foreground && !_paused) break;
           engine.manifest.setSetting('paused', '0');
           _setPaused(false);
+          if (_foreground) _restartForegroundCheck();
           if (_androidForeground) {
-            _restartForegroundCheck();
             _verifyPassWanted = true;
             engine.requestFullVerification();
           }
@@ -1931,7 +2140,7 @@ class WorkerLoop {
             'rootIdentity': tree.native.identity(tree.fd),
           });
         case 'open':
-          if (_androidForeground) {
+          if (_foreground) {
             await _openForegroundFile(command);
             break;
           }

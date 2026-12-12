@@ -17,6 +17,7 @@ class FlutterWindow : public Win32Window {
   // shows it (spec #32 W3, as the Linux runner).
   FlutterWindow(const flutter::DartProject& project, bool background);
   virtual ~FlutterWindow();
+  void FinishLifecycleTrace() { trace_.Finish(); }
 
  protected:
   // Win32Window:
@@ -33,6 +34,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
 
   // Window, tray and activation channels, and session end.
+  LifecycleTrace trace_;
   std::unique_ptr<DesktopIntegration> desktop_;
 
   bool background_;

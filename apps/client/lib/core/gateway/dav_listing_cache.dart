@@ -41,6 +41,7 @@ class DavListingCache {
   static final _forProfile = Expando<DavListingCache>();
   static const _anchor = 'davListingAnchorV1';
   static const _tree = 'davListingTreeV1';
+  static const _profileIdentity = 'davListingProfileV1';
 
   // Multiple transports can briefly share the worker's locked profile during
   // certificate renewal. Prevent a traversal from publishing over a newer
@@ -57,7 +58,7 @@ class DavListingCache {
     profile.deleteSetting(_tree, cache: true);
   }
 
-  String? _binding(Uri origin) {
+  String? _binding(Uri origin, {required bool desktop}) {
     final server = Uri.tryParse(profile.setting('server') ?? '');
     final account = profile.setting('accountUid');
     final device = profile.setting('deviceId');
@@ -71,7 +72,13 @@ class DavListingCache {
         device.isEmpty) {
       return null;
     }
+    var profileIdentity = profile.setting(_profileIdentity);
+    if (desktop && profileIdentity == null) {
+      profileIdentity = uniqueId();
+      profile.setSetting(_profileIdentity, profileIdentity, cache: true);
+    }
     return jsonEncode([
+      if (desktop) profileIdentity,
       origin.origin,
       account,
       device,
@@ -96,19 +103,23 @@ class DavListingCache {
     revision++;
   }
 
-  ({Map<String, ListedFolder> folders, ListingAge age, String shares})? load(
-    Uri origin,
-    DateTime now,
-    Duration interval,
-  ) {
+  ({
+    Map<String, ListedFolder> folders,
+    ListingAge age,
+    String shares,
+    String? rootIdentity,
+  })?
+  load(Uri origin, DateTime now, Duration interval, {bool desktop = false}) {
     final anchor = profile.setting(_anchor);
     if (anchor == null) return null;
     try {
       final meta = jsonDecode(anchor) as Map<String, dynamic>;
-      final binding = _binding(origin);
+      final binding = _binding(origin, desktop: desktop);
+      final rootIdentity = meta['rootIdentity'] as String?;
       if (binding == null ||
           meta['binding'] != binding ||
-          meta['format'] != 1) {
+          meta['format'] != 1 ||
+          (desktop && rootIdentity == null)) {
         throw const FormatException('Foreign listing generation.');
       }
       final age = (
@@ -134,6 +145,7 @@ class DavListingCache {
         folders: _decodeTree(payload),
         age: age,
         shares: meta['shares'] as String,
+        rootIdentity: rootIdentity,
       );
     } on FormatException {
       invalidate();
@@ -151,8 +163,9 @@ class DavListingCache {
     ListingAge age,
     String shares, {
     required bool changed,
+    String? rootIdentity,
   }) {
-    final binding = _binding(origin);
+    final binding = _binding(origin, desktop: rootIdentity != null);
     if (binding == null) {
       invalidate();
       return;
@@ -171,6 +184,7 @@ class DavListingCache {
       'format': 1,
       'binding': binding,
       'shares': shares,
+      'rootIdentity': ?rootIdentity,
       'fullWall': age.fullWall,
       'fullServer': age.fullServer,
       'wall': age.wall,

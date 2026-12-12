@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME} WIN32
   "desktop_integration.cpp"
   "flutter_window.cpp"
+  "lifecycle_trace.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"
@@ -27,6 +28,16 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MAJOR=${FLUTT
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_MINOR=${FLUTTER_VERSION_MINOR}")
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_PATCH=${FLUTTER_VERSION_PATCH}")
 target_compile_definitions(${BINARY_NAME} PRIVATE "FLUTTER_VERSION_BUILD=${FLUTTER_VERSION_BUILD}")
+
+# The release receipt and lifecycle trace both use the committed client
+# number, even when Flutter builds with its default pubspec version.
+set(ANJ_RELEASE_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../../release-version.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ANJ_RELEASE_VERSION_FILE}")
+file(READ "${ANJ_RELEASE_VERSION_FILE}" ANJ_RELEASE_VERSION)
+if(NOT ANJ_RELEASE_VERSION MATCHES "\"version_code\"[ \t\r\n]*:[ \t\r\n]*([1-9][0-9]*)")
+  message(FATAL_ERROR "release-version.json must contain a client version_code")
+endif()
+target_compile_definitions(${BINARY_NAME} PRIVATE "ANJ_RELEASE_CODE=${CMAKE_MATCH_1}")
 
 # Disable Windows macros that collide with C++ standard library functions.
 target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")

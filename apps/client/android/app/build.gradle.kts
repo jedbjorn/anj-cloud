@@ -15,9 +15,13 @@ plugins {
 // names its properties file in ANJ_ANDROID_SIGNING; without it a release build stays unsigned.
 // ANJ_SOURCE_HEAD is the commit a release was built from, stamped into the manifest as
 // cloud.anj.source_head so deploy/release.py can check it is on main (empty otherwise).
-val releaseSigning: Properties? = System.getenv("ANJ_ANDROID_SIGNING")?.takeIf { it.isNotBlank() }?.let { path ->
+val publicRelease = System.getenv("ANJ_PUBLIC_ANDROID_RELEASE") == "1"
+val signingPath = System.getenv("ANJ_ANDROID_SIGNING")?.takeIf { it.isNotBlank() }
+require(!publicRelease || signingPath == null) { "A public Android release must be unsigned" }
+val releaseSigning: Properties? = signingPath?.let { path ->
     Properties().apply { file(path).inputStream().use { load(it) } }
 }
+val nativeAbis = if (publicRelease) listOf("arm64-v8a") else listOf("arm64-v8a", "x86_64")
 
 android {
     namespace = "cloud.anj.anj_cloud"
@@ -36,8 +40,12 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         // Generic ABI baselines (#12): arm64-v8a for phones, x86_64 for the VM host emulator.
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
-        externalNativeBuild { ndkBuild { abiFilters("arm64-v8a", "x86_64") } }
+        ndk {
+            // The public APK is one arm64-v8a APK, with the original versionCode.
+            if (publicRelease) abiFilters.clear()
+            abiFilters += nativeAbis
+        }
+        externalNativeBuild { ndkBuild { abiFilters(*nativeAbis.toTypedArray()) } }
         manifestPlaceholders["appLabel"] = "AnJ Cloud"
         manifestPlaceholders["sourceHead"] = System.getenv("ANJ_SOURCE_HEAD") ?: ""
     }

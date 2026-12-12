@@ -2,7 +2,7 @@
 # Checks a built "AnJ Cloud.app" against spec #31's build settings. Runs on
 # macOS. Prints one line per check; exit 0 only when every check passes.
 #
-#   verify_bundle.sh <path/to/AnJ Cloud.app> debug|profile|release
+#   verify_bundle.sh <path/to/AnJ Cloud.app> debug|profile|release [--public-release]
 set -u
 app=${1:?usage: verify_bundle.sh <AnJ Cloud.app> debug|release}
 mode=${2:?usage: verify_bundle.sh <AnJ Cloud.app> debug|profile|release}
@@ -73,10 +73,16 @@ case "$mode" in
   *) echo "FAIL  unknown mode $mode"; failed=1 ;;
 esac
 
-# Every nested Mach-O is signed (the seal check covers this; listed for
-# the evidence).
-find "$app/Contents/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) | sort | while read -r nested; do
-  echo "info  nested $(basename "$nested"): $(sig "$nested" | grep -E '^Signature=' | head -1)"
+# The seal check covers nested code. Public releases also require ad-hoc signatures throughout.
+for nested in "$app"/Contents/Frameworks/*.framework "$app"/Contents/Frameworks/*.dylib; do
+  [ -e "$nested" ] || continue
+  signature=$(sig "$nested")
+  name=$(basename "$nested")
+  if [ "${3:-}" = --public-release ]; then
+    check "$name is ad-hoc signed" has "$signature" '^Signature=adhoc$'
+  else
+    echo "info  nested $name: $(printf '%s\n' "$signature" | grep -E '^Signature=' | head -1)"
+  fi
 done
 echo "info  cdhash $(sig "$app" | sed -n 's/^CDHash=//p')"
 # The runner's test seams (ANJ_TEST_SEAMS: the test keychain override) are

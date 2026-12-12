@@ -62,7 +62,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   window.SetQuitOnClose(true);
 
   ::MSG msg;
-  while (::GetMessage(&msg, nullptr, 0, 0)) {
+  BOOL message_result;
+  while ((message_result = ::GetMessage(&msg, nullptr, 0, 0)) > 0) {
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
@@ -77,5 +78,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   window.Destroy();
 
   ::CoUninitialize();
-  return EXIT_SUCCESS;
+  if (message_result == 0) window.FinishLifecycleTrace();
+  return message_result == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
