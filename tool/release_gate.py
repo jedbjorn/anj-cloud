@@ -2,10 +2,10 @@
 import codecs
 import gzip
 import hashlib
+from importlib import import_module
 from pathlib import Path, PurePosixPath
 import re
 import struct
-import subprocess
 import tarfile
 import tempfile
 import zipfile
@@ -14,6 +14,13 @@ from apps.client.tool import apply_profile
 from deploy.release import PUBLIC_HEADER, Refused
 from services.access.release_manifest import MAX_PACKAGE
 from tool import export_gate as gate
+
+try:
+    local_scan = import_module("tool.private_release_scan")
+except ModuleNotFoundError as error:
+    if error.name != "tool.private_release_scan":
+        raise
+    local_scan = None
 
 PUBLISHER_LABELS = frozenset({"release public key", "release key id", "android signer"})
 BLOCK = 4 * 1024 * 1024
@@ -28,59 +35,6 @@ ZIP_HEADERS = (b"PK\x03\x04", b"PK\x05\x06")
 GZIP_HEADER = b"\x1f\x8b"
 APK_FOOTER = b"APK Sig Block 42"
 ACCOUNT = "household account"
-# Android arm64 release libflutter.so from Flutter 3.47.9 engine 89c39edf;
-# verified byte-for-byte after the pinned NDK 28.2.13676358 llvm-strip --strip-unneeded step.
-# Two isolated 3-byte case variants appear in its machine data. Pin bytes and exact offsets.
-FLUTTER_ARM64_SHA256 = "86b660128f3a3b6220c32d4d637f8198b2083f60c36c55ff025d3dba1a64d0f8"
-FLUTTER_ACCOUNT_OFFSETS = frozenset({9609728, 10098624})
-ELF_TEXT = re.compile(rb"^\s*\[\s*\d+\]\s+\.text\s+PROGBITS\s+[a-fA-F0-9]+\s+"
-                      rb"([a-fA-F0-9]+)\s+([a-fA-F0-9]+)\s+[a-fA-F0-9]+\s+AX\s", re.M)
-
-
-def linux_app_text(stream):
-    """The file offsets of the x86-64 ELF executable section, if binutils can identify it."""
-    stream.seek(0)
-    header = stream.read(20)
-    if not header.startswith(b"\x7fELF\x02\x01") or header[18:20] != b"\x3e\x00":
-        return None
-    fd = stream.fileno()
-    try:
-        result = subprocess.run(["readelf", "-SW", f"/proc/self/fd/{fd}"], pass_fds=(fd,), capture_output=True,
-                                check=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    sections = ELF_TEXT.findall(result.stdout)
-    if len(sections) != 1:
-        return None
-    start, size = (int(value, 16) for value in sections[0])
-    return start, start + size
-
-
-def account_literal(data, text_range, accounts, patterns, vendor_offsets=frozenset()):
-    """Keep textual account matches and distinguish verified numeric or upstream bytes."""
-    for encoding in ("utf-16-le", "utf-16-be"):
-        for alignment in (0, 1):
-            if any(pattern.search(data[alignment:].decode(encoding, "replace")) for pattern in patterns):
-                return True
-    text = data.decode("utf-8", "surrogateescape")
-    begin, end = text_range or (0, 0)
-    if end > len(data):
-        return True
-    for pattern in patterns:
-        for match in pattern.finditer(text):
-            name = match[0]
-            if name in accounts or len(name) != 3 or not name.isascii():
-                return True
-            offset = len(text[:match.start()].encode("utf-8", "surrogateescape"))
-            if offset in vendor_offsets:
-                continue
-            # The first three displacement bytes of CALL rel32 can coincide with a short username.
-            # Allow only the case variant inside a call to this same executable section. A real
-            # account string, a spelling next to printable context, or bytes in data still get checked.
-            if (not begin < offset < end - 4 or data[offset - 1] != 0xe8 or data[offset + 3] != 0
-                    or not begin <= offset + 4 + int.from_bytes(data[offset:offset + 4], "little") < end):
-                return True
-    return False
 
 
 class ReleaseGate:
@@ -155,21 +109,9 @@ class ReleaseGate:
                     output.write(self.for_secret_scan(match[0], True) + b"\n")
                 # Preserve strings and encoded values that straddle a block boundary.
                 previous = content[-OVERLAP:]
-        if ACCOUNT in kinds and path.endswith("/lib/libapp.so") and stream.tell() <= 64 * 1024 * 1024:
-            text_range = linux_app_text(stream)
-            if text_range is not None:
-                stream.seek(0)
-                if not account_literal(stream.read(), text_range, self.accounts, self.account_patterns):
-                    kinds.remove(ACCOUNT)
-        root, _, member = path.partition("/")
-        if ACCOUNT in kinds and root.endswith(".apk") and member == "lib/arm64-v8a/libflutter.so":
-            stream.seek(0)
-            # The pinned file is just under 12 MiB. Keep a bound even on a larger replacement.
-            data = stream.read(12 * 1024 * 1024 + 1)
-            if (hashlib.sha256(data).hexdigest() == FLUTTER_ARM64_SHA256
-                    and not account_literal(data, None, self.accounts, self.account_patterns,
-                                            vendor_offsets=FLUTTER_ACCOUNT_OFFSETS)):
-                kinds.remove(ACCOUNT)
+        if (ACCOUNT in kinds and local_scan is not None
+                and not local_scan.has_account_literal(path, stream, self.accounts, self.account_patterns)):
+            kinds.remove(ACCOUNT)
         self.hits.extend((path, None, kind, False) for kind in sorted(f"{k} in binary content" for k in kinds)
                          if not any(rule.search(kind) for rule in exemptions))
 

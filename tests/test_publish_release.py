@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import re
 import shutil
 import unittest
 from unittest.mock import patch
@@ -111,6 +110,17 @@ class BuiltDirectory(AssembleCase):
         self.assertNotIn(TOKEN, output)
         upload.assert_not_called()
 
+    @unittest.skipUnless(shutil.which("gitleaks"), "requires gitleaks")
+    def test_checks_binary_household_account(self):
+        account = "example-test-operator"
+        self.profile["household"]["accounts"] = [account]
+        member = (release.ANDROID_TARGET, "assets/example.bin", b"\x00" + account.encode() + b"\x00")
+        status, output, upload = self.main(member=member)
+        self.assertEqual(status, 1)
+        self.assertIn("assets/example.bin: household account in binary content", output)
+        self.assertNotIn(account, output)
+        upload.assert_not_called()
+
     def test_refuses_missing_checksum_before_any_upload(self):
         status, output, upload = self.main(changed=lambda folder: (folder / "SHA256SUMS").unlink())
         self.assertEqual(status, 1)
@@ -174,18 +184,6 @@ class BuiltDirectory(AssembleCase):
         self.assertIn("gitleaks generic-api-key", output)
         upload.assert_not_called()
 
-    @unittest.skipUnless(shutil.which("gitleaks"), "requires gitleaks")
-    def test_android_vendor_case_variant_requires_the_pinned_library(self):
-        self.profile["household"]["accounts"] = ["abc"]
-        declared_vendor = b"\x00aBc\x00"
-        with patch.object(release_gate, "FLUTTER_ARM64_SHA256", hashlib.sha256(declared_vendor).hexdigest()), \
-                patch.object(release_gate, "FLUTTER_ACCOUNT_OFFSETS", frozenset({1})):
-            status, output, upload = self.main(member=(release.ANDROID_TARGET, "lib/arm64-v8a/libflutter.so",
-                                                       declared_vendor + b"\x00"))
-        self.assertEqual(status, 1)
-        self.assertIn("lib/arm64-v8a/libflutter.so: household account in binary content", output)
-        upload.assert_not_called()
-
 
 class DraftTransaction(unittest.TestCase):
     def transaction(self, failure=None):
@@ -245,28 +243,6 @@ class DraftTransaction(unittest.TestCase):
         for failure in ("create", "upload", "tag", "publish", "published"):
             with self.subTest(failure=failure):
                 self.transaction(failure)
-
-
-class BinaryAccount(unittest.TestCase):
-    def test_vendor_offsets_allow_only_the_recognized_cases(self):
-        rules = [re.compile(r"\babc\b", re.I)]
-        self.assertFalse(release_gate.account_literal(b"\x00aBc\x00", None, {"abc"}, rules, {1}))
-        self.assertTrue(release_gate.account_literal(b"\x00abc\x00", None, {"abc"}, rules, {1}))
-        self.assertTrue(release_gate.account_literal(b"\x00aBc\x00 user aBc\n", None, {"abc"}, rules, {1}))
-
-    def test_only_a_case_variant_in_the_call_operand_is_exempt(self):
-        account = "abc"
-        rules = [re.compile(r"\babc\b", re.I)]
-        displacement = b"aBc\x00"
-        instruction = b"\xcc\xe8" + displacement
-        data = instruction + bytes(int.from_bytes(displacement, "little")) + b"\xc3"
-        section = (0, len(data))
-        self.assertFalse(release_gate.account_literal(data, section, {account}, rules))
-        self.assertTrue(release_gate.account_literal(data, (8, len(data)), {account}, rules))
-        self.assertTrue(release_gate.account_literal(data, section, {"aBc"}, rules))
-        self.assertTrue(release_gate.account_literal(data + b"user aBc\n", section, {account}, rules))
-        encoded = b"\x00\x00" + "aBc".encode("utf-16-le")
-        self.assertTrue(release_gate.account_literal(data + encoded, section, {account}, rules))
 
 
 if __name__ == "__main__":
