@@ -14,6 +14,7 @@ TAG = re.compile(r"v(\d{4}\.\d{2}\.\d{2}\.(\d+))(?:-rc\.[1-9]\d*)?")
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"sha256:([a-f0-9]{64})")
 BUNDLE_RECEIPT = "AnJ Cloud.app/Contents/Resources/bundle-receipt.json"
+RETEST = Path(__file__).with_name("mac-public-retest.json")
 
 
 def require(condition, error):
@@ -57,18 +58,28 @@ def read_artifact(artifact, destination):
 def main():
     os.umask(0o077)
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    trigger = event["workflow_run"]
-    require(event["action"] == "completed" and event["repository"]["full_name"] == EXPECTED_REPOSITORY and
-            event["repository"]["private"] is False, "Expected completion of a public tag build")
-    tag, expected = trigger["head_branch"], trigger["head_sha"]
-    run_id, attempt = trigger["id"], trigger["run_attempt"]
+    require(event["repository"]["full_name"] == EXPECTED_REPOSITORY and event["repository"]["private"] is False,
+            "Expected an event in the canonical public repository")
+    trigger = event.get("workflow_run")
+    retest = None
+    if trigger is not None:
+        require(event["action"] == "completed", "Expected completion of a public tag build")
+        tag, expected = trigger["head_branch"], trigger["head_sha"]
+        run_id, attempt = trigger["id"], trigger["run_attempt"]
+    else:
+        require(os.environ["GITHUB_EVENT_NAME"] == "push" and event["ref"] == "refs/heads/main" and
+                event["repository"]["default_branch"] == "main" and event["after"] == os.environ["GITHUB_SHA"],
+                "Only a trusted main push can request an exact public retest")
+        retest = json.loads(RETEST.read_text())
+        tag, expected = retest["tag"], retest["source_head"]
+        run_id, attempt = retest["run_id"], retest["run_attempt"]
     parts = TAG.fullmatch(tag)
     require(parts and SHA.fullmatch(expected) and type(run_id) is int and run_id > 0 and
             type(attempt) is int and attempt > 0, "Invalid release tag, source SHA, run ID or attempt")
     version, code = parts[1], int(parts[2])
     workflow_run = f"actions/runs/{run_id}/attempts/{attempt}"
     run = api(workflow_run)
-    for candidate in (trigger, run):
+    for candidate in (run, trigger) if trigger is not None else (run,):
         require(candidate["name"] == "Client tag builds" and candidate["path"] == WORKFLOW_PATH and
                 candidate["id"] == run_id and candidate["run_attempt"] == attempt and
                 candidate["event"] == "push" and candidate["status"] == "completed" and
@@ -92,6 +103,8 @@ def main():
     artifacts = api(f"actions/runs/{run_id}/artifacts?name={approved_name}")["artifacts"]
     matches = [artifact for artifact in artifacts if artifact["name"] == approved_name and not artifact["expired"]]
     require(len(matches) == 1, "The exact macOS artifact was not found in the candidate run")
+    if retest is not None:
+        require(matches[0]["id"] == retest["artifact_id"], "The immutable artifact differs from the audited retest")
     directory = Path(os.environ["RUNNER_TEMP"]) / "anj-reconnect-qa"
     directory.mkdir()
     name = read_artifact(matches[0], directory)
@@ -99,6 +112,8 @@ def main():
             "The archive name differs from the tag's release identity")
     archive = directory / name
     checksum = sha256(archive)
+    if retest is not None:
+        require(checksum == retest["archive_sha256"], "The archive differs from the audited retest SHA-256")
     require((directory / (name + ".sha256")).read_text() == f"{checksum}  {name}\n",
             "The archive differs from the Actions checksum")
     candidate_identity = {"target": "macos-arm64", "source_head": expected, "version": version, "version_code": code}

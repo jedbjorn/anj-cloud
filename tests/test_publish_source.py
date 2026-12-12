@@ -112,6 +112,146 @@ if file.exists() and any(line.startswith("ghp_") for line in file.read_text().sp
     def source(self, commit, *args, **kwargs):
         return self.invoke("source", commit, "--stand-in-repo", str(self.public), *args, **kwargs)
 
+    def candidate(self):
+        self.source(self.first, "--tag", "--rc", "2")
+        reviewed = git(self.public, "rev-parse", "main")
+        tag = "v" + client_version.release_version(self.public, reviewed)[1] + "-rc.2"
+        self.write("qa.txt", "Later qualification-only work\n")
+        self.source(self.commit())
+        return reviewed, tag, git(self.public, "rev-parse", "main")
+
+    def promote(self, commit, tag, reviewed, *, ci=None, workflow_fields=None, job_fields=None, ok=True):
+        project = publish.publish_release.PUBLIC_REPOSITORY
+        profile_text = self.profile.read_text()
+        self.profile.write_text(profile_text.replace("example-owner/product", project))
+        checked_export, publisher_git = publish.checked_export, publish.git
+
+        def verify_export(*args, strict, test_inputs):
+            self.assertTrue(strict)
+            self.assertFalse(test_inputs)
+            # Use the same exporter with its fixture resolver once the command selected its strict path.
+            return checked_export(*args, strict=False, test_inputs=True)
+
+        def private_origin(repository, *args, **kwargs):
+            if repository == self.checkout and args == ("remote", "get-url", "origin"):
+                return "https://github.com/" + project + "-private"
+            return publisher_git(repository, *args, **kwargs)
+
+        workflows = list(publish.CANDIDATE_WORKFLOWS)
+
+        def github(endpoint, **kwargs):
+            if "/workflows/" in endpoint:
+                workflow = endpoint.split("/workflows/", 1)[1].split("/", 1)[0]
+                self.assertTrue(endpoint.endswith(f"?branch={tag}&event=push&head_sha={reviewed}&per_page=1"))
+                run = dict(head_sha=reviewed, head_branch=tag, event="push", status="completed", conclusion="success",
+                           head_repository={"full_name": project, "private": False},
+                           id=workflows.index(workflow) + 1, run_attempt=2)
+                run.update(workflow_fields or {})
+                return {"workflow_runs": [run]}
+            _prefix, run, _attempts, attempt, _jobs = endpoint.split("/")[-5:]
+            self.assertEqual(attempt, "2")
+            return {"jobs": [
+                dict(name=name, head_sha=reviewed, status="completed", conclusion="success")
+                | (job_fields or {}) for name in publish.CANDIDATE_WORKFLOWS[workflows[int(run) - 1]]
+            ]}
+
+        def main_ci(repository, public_commit, deadline):
+            self.assertEqual((repository, public_commit), (project, reviewed))
+            return "passed" if ci is None else ci()
+
+        try:
+            with patch.object(publish, "git", side_effect=private_origin), \
+                    patch.object(publish, "public_destination", return_value=self.public), \
+                    patch.object(publish, "checked_export", side_effect=verify_export), \
+                    patch.object(publish, "github", side_effect=github):
+                return self.invoke("promote-rc", commit, tag, reviewed, ci=main_ci, ok=ok)
+        finally:
+            self.profile.write_text(profile_text)
+
+    def test_promotes_exact_older_public_candidate_and_retries(self):
+        reviewed, tag, newer = self.candidate()
+        self.assertNotEqual(reviewed, newer)
+        final = tag.removesuffix("-rc.2")
+        git(self.public, "tag", "-fa", tag, reviewed, "-m", "Reviewed candidate")
+        rc_object = git(self.public, "rev-parse", "refs/tags/" + tag)
+        result = self.promote(self.first, tag, reviewed)
+        self.assertIn(f"Tag {final} points to {reviewed}.", result)
+        self.assertEqual(git(self.public, "rev-parse", "main"), newer)
+        self.assertEqual(git(self.public, "rev-parse", "refs/tags/" + tag), rc_object)
+        self.assertEqual(git(self.public, "rev-parse", "refs/tags/" + final), reviewed)
+        self.assertIn("Existing tag", self.promote(self.first, tag, reviewed))
+        self.assertEqual(git(self.public, "rev-list", "--all", "--count"), "2")
+
+    def test_promotion_refuses_wrong_tree_commit_version_or_ancestry(self):
+        reviewed, tag, newer = self.candidate()
+        refs = git(self.public, "show-ref")
+        new_private = git(self.checkout, "rev-parse", "HEAD")
+        self.assertIn("does not equal", self.promote(new_private, tag, reviewed, ok=False))
+        self.assertIn("expected commit", self.promote(self.first, tag, newer, ok=False))
+        self.assertEqual(git(self.public, "show-ref"), refs)
+        wrong_name = "v2001.02.03.199-rc.2"
+        git(self.public, "tag", wrong_name, reviewed)
+        self.assertIn("release version", self.promote(self.first, wrong_name, reviewed, ok=False))
+        root = git(self.public, "commit-tree", git(self.public, "rev-parse", reviewed + "^{tree}"), "-m", "Outside main")
+        git(self.public, "update-ref", "refs/tags/" + tag, root)
+        self.assertIn("not on public main", self.promote(self.first, tag, root, ok=False))
+        self.assertEqual(set(git(self.public, "tag").splitlines()), {tag, wrong_name})
+
+    def test_promotion_refuses_when_public_checks_are_incomplete(self):
+        reviewed, tag, _ = self.candidate()
+        refs = git(self.public, "show-ref")
+        self.assertIn("Public main CI", self.promote(self.first, tag, reviewed, ci=lambda: "pending", ok=False))
+        for fields in ({"head_branch": tag + "9"}, {"head_sha": "a" * 40}, {"event": "workflow_dispatch"},
+                       {"conclusion": "failure"}, {"status": "in_progress"}):
+            with self.subTest(fields=fields):
+                result = self.promote(self.first, tag, reviewed, workflow_fields=fields, ok=False)
+                self.assertIn("matching windows-release.yml run has not succeeded", result)
+        result = self.promote(self.first, tag, reviewed, job_fields={"conclusion": "skipped"}, ok=False)
+        self.assertIn("required windows-release.yml jobs have not succeeded", result)
+        self.assertEqual(git(self.public, "show-ref"), refs)
+
+    def test_promotion_refuses_ref_moves_and_a_conflicting_final_tag(self):
+        reviewed, tag, newer = self.candidate()
+        final_ref = "refs/tags/" + tag.removesuffix("-rc.2")
+        git(self.public, "update-ref", final_ref, newer)
+        self.assertIn("already identifies a different commit", self.promote(self.first, tag, reviewed, ok=False))
+        self.assertEqual(git(self.public, "rev-parse", final_ref), newer)
+        git(self.public, "update-ref", "-d", final_ref)
+
+        def move_candidate():
+            git(self.public, "tag", "-fa", tag, reviewed, "-m", "Moved tag object, same commit")
+            return "passed"
+
+        result = self.promote(self.first, tag, reviewed, ci=move_candidate, ok=False)
+        self.assertIn("public refs changed", result)
+        self.assertEqual(git(self.public, "tag"), tag)
+        self.assertEqual(git(self.public, "rev-parse", "main"), newer)
+
+    def test_promotion_requires_clean_current_development_main(self):
+        reviewed, tag, _ = self.candidate()
+        file = self.write("untracked.txt", "local edit\n")
+        self.assertIn("clean development checkout", self.promote(self.first, tag, reviewed, ok=False))
+        file.unlink()
+        git(self.checkout, "checkout", "--detach", self.first)
+        self.assertIn("current development main", self.promote(self.first, tag, reviewed, ok=False))
+        self.assertEqual(git(self.public, "tag"), tag)
+
+    def test_promotion_cannot_overwrite_a_concurrently_created_final_tag(self):
+        reviewed, tag, newer = self.candidate()
+        final_ref = "refs/tags/" + tag.removesuffix("-rc.2")
+        original = publish.git
+
+        def race_before_push(repo, *args, **kwargs):
+            if args[0] == "push":
+                git(self.public, "update-ref", final_ref, newer)
+            return original(repo, *args, **kwargs)
+
+        with patch.object(publish, "git", side_effect=race_before_push):
+            result = self.promote(self.first, tag, reviewed, ok=False)
+        self.assertIn("Final tag push failed", result)
+        self.assertEqual(git(self.public, "rev-parse", final_ref), newer)
+        self.assertEqual(git(self.public, "rev-parse", "refs/tags/" + tag), reviewed)
+
     def test_snapshots_and_metadata(self):
         self.write("record.txt", "second\n")
         second = self.commit()

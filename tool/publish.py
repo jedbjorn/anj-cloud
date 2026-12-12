@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check a development snapshot or publish its checked files to public main."""
+"""Check a development snapshot, publish checked files, or promote a reviewed public candidate."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -16,10 +16,15 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from deploy import client_version, deployment_profile  # noqa: E402
-from deploy.release import GITHUB_REPOSITORY, Refused, public_remote  # noqa: E402
+from deploy.release import GITHUB_REPOSITORY, WINDOWS_WORKFLOW, Refused, public_remote  # noqa: E402
 from tool import export_gate, publish_release  # noqa: E402
 
 MAIN = "refs/heads/main"
+CANDIDATE_TAG = re.compile(r"(v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*)-rc\.[1-9][0-9]*")
+CANDIDATE_WORKFLOWS = {
+    WINDOWS_WORKFLOW: {"Signed Windows x86_64"},
+    "client-tag-builds.yml": {"linux-x86_64", "macos-arm64", "android-arm64"},
+}
 DEFAULT_KEY = "~/.local/share/anj-cloud/publish-key"
 # A user-level attributes file (text, eol, ident, filters) must not change the bytes read or written.
 NO_USER_ATTRIBUTES = "core.attributesFile=" + os.devnull
@@ -54,11 +59,13 @@ def isolated_git_env():
                 GIT_CONFIG_KEY_0="core.attributesFile", GIT_CONFIG_VALUE_0=os.devnull)
 
 
-def source_commit(checkout, requested, publishing, repository, stand_in):
-    env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")
+def source_commit(checkout, requested, publishing, repository, stand_in, *, current_main=False):
+    env = {key: value for key, value in os.environ.items() if not current_main or not key.startswith("GIT_")}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     if publishing:
-        if git(checkout, "status", "--porcelain", "--untracked-files=no", env=env):
-            raise Refused("Commit or restore tracked changes before publishing.")
+        if git(checkout, "status", "--porcelain", "--untracked-files=" + ("normal" if current_main else "no"), env=env):
+            raise Refused("Promotion requires a clean development checkout." if current_main
+                          else "Commit or restore tracked changes before publishing.")
         if stand_in is None:
             owner = repository.split("/")[0]
             private = f"{owner}/anj-cloud-private"
@@ -69,8 +76,12 @@ def source_commit(checkout, requested, publishing, repository, stand_in):
         git(checkout, "fetch", "--no-tags", "--no-recurse-submodules", "origin", MAIN, env=env,
             message="Could not fetch development main.")
         main = git(checkout, "rev-parse", "--verify", "FETCH_HEAD^{commit}", env=env)
-        git(checkout, "merge-base", "--is-ancestor", "HEAD", main, env=env,
-            message="The running checkout's HEAD must be on fetched development main.")
+        if current_main:
+            if git(checkout, "rev-parse", "HEAD", env=env) != main:
+                raise Refused("Promotion requires the current development main.")
+        else:
+            git(checkout, "merge-base", "--is-ancestor", "HEAD", main, env=env,
+                message="The running checkout's HEAD must be on fetched development main.")
         git(checkout, "ls-files", "--error-unmatch", "--", "tool/publish.py", "tool/export_public.sh",
             "tool/export_gate.py", "tool/gitleaks.toml", "tool/gate_allowlist.txt", "tool/approved_binaries.txt",
             env=env, message="The running publish and export tools and their lists must be tracked on main.")
@@ -238,13 +249,17 @@ def public_destination(settings, stand_in, env):
     return f"git@github.com:{settings['github']}.git"
 
 
-def publish_tree(export, remote, settings, stand_in, source, env):
+def export_tree(export, env):
     git(export, "init", "--quiet", "--initial-branch=main", env=env)
     # git add must record the exact scanned bytes, even for paths carrying text/filter attributes.
     (export / ".git/info").mkdir(exist_ok=True)
     (export / ".git/info/attributes").write_text("* -text -crlf -ident -filter -working-tree-encoding\n")
     git(export, "add", "--force", "--all", env=env)
-    tree = git(export, "write-tree", env=env)
+    return git(export, "write-tree", env=env)
+
+
+def publish_tree(export, remote, settings, stand_in, source, env):
+    tree = export_tree(export, env)
     listed = git(export, "ls-remote", "--refs", remote, env=env)
     parents = []
     if listed:
@@ -289,6 +304,75 @@ def publish_tag(export, remote, settings, stand_in, commit, rc, env, reader):
     print(f"Tag {tag} points to {commit}.")
 
 
+def check_candidate_builds(repository, tag, commit):
+    for workflow, required in CANDIDATE_WORKFLOWS.items():
+        runs = github(f"repos/{repository}/actions/workflows/{workflow}/runs"
+                      f"?branch={tag}&event=push&head_sha={commit}&per_page=1")["workflow_runs"]
+        if not runs:
+            raise Refused(f"The candidate has no matching {workflow} run.")
+        run = runs[0]
+        if (run["head_sha"] != commit or run["head_branch"] != tag or run["event"] != "push"
+                or run["head_repository"]["full_name"] != repository or run["head_repository"]["private"] is not False
+                or run["status"] != "completed" or run["conclusion"] != "success"):
+            raise Refused(f"The candidate's matching {workflow} run has not succeeded.")
+        run_id, attempt = run["id"], run["run_attempt"]
+        if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            raise Refused("Could not verify the candidate's workflow run identity.")
+        jobs = github(f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")["jobs"]
+        passed = {job["name"] for job in jobs if job["head_sha"] == commit
+                  and job["status"] == "completed" and job["conclusion"] == "success"}
+        if not required <= passed:
+            raise Refused(f"The candidate's required {workflow} jobs have not succeeded.")
+
+
+def promote_candidate(export, remote, repository, tag, commit, env, reader):
+    final = CANDIDATE_TAG.fullmatch(tag)[1]
+    rc_ref, final_ref = f"refs/tags/{tag}", f"refs/tags/{final}"
+    tree = export_tree(export, env)
+
+    def public_refs():
+        listed = git(export, "ls-remote", remote, MAIN, rc_ref, rc_ref + "^{}", final_ref, final_ref + "^{}",
+                     env=env, message="Could not read the public candidate and final refs.")
+        return {ref: oid for oid, ref in (line.split("\t") for line in listed.splitlines())}
+
+    def peeled(refs, ref):
+        return refs.get(ref + "^{}", refs.get(ref))
+
+    refs = public_refs()
+    if MAIN not in refs or rc_ref not in refs or peeled(refs, rc_ref) != commit:
+        raise Refused("The public candidate ref does not identify the expected commit on public main.")
+    if final_ref in refs and peeled(refs, final_ref) != commit:
+        raise Refused("The final tag already identifies a different commit.")
+    fetched_main, fetched_rc = "refs/anj-publish/main", "refs/anj-publish/candidate"
+    git(export, "fetch", "--quiet", "--no-tags", remote, f"{MAIN}:{fetched_main}", f"{rc_ref}:{fetched_rc}", env=env,
+        message="Could not fetch public main and the candidate.")
+    if (git(export, "rev-parse", fetched_main, env=env) != refs[MAIN]
+            or git(export, "rev-parse", fetched_rc, env=env) != refs[rc_ref]
+            or git(export, "rev-parse", f"{fetched_rc}^{{commit}}", env=env) != commit):
+        raise Refused("Public main or the candidate ref changed during fetch. Retry the promotion.")
+    git(export, "merge-base", "--is-ancestor", commit, fetched_main, env=env,
+        message="The reviewed candidate is not on public main.")
+    if git(export, "rev-parse", f"{commit}^{{tree}}", env=env) != tree:
+        raise Refused("The strict export does not equal the public candidate tree.")
+    _, version = client_version.release_version(export, commit, env=env)
+    if final != f"v{version}":
+        raise Refused("The candidate tag does not match the release version in its source.")
+    if (reader or ci_status)(repository, commit, time.monotonic() + 120) != "passed":
+        raise Refused("Public main CI for the reviewed candidate has not succeeded.")
+    check_candidate_builds(repository, tag, commit)
+    if public_refs() != refs:
+        raise Refused("The public refs changed during verification. Retry the promotion.")
+    existing = final_ref in refs
+    if not existing:
+        # A non-forced push can create this tag or accept an identical concurrent creation.
+        git(export, "push", "--no-follow-tags", remote, f"{commit}:{final_ref}", env=env,
+            message="Final tag push failed. Verify the public tag before retrying.")
+        refs[final_ref] = commit
+    if public_refs() != refs:
+        raise Refused("The final tag and public refs could not be verified after promotion.")
+    print(f"{'Existing tag' if existing else 'Tag'} {final} points to {commit}.")
+
+
 def interrupt_release(_signal, _frame):
     # A normal termination takes the same rollback path as Ctrl-C.
     raise KeyboardInterrupt
@@ -304,14 +388,22 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
     source.add_argument("--stand-in-repo", type=Path)
     source.add_argument("--tag", action="store_true")
     source.add_argument("--rc", type=int)
+    promote = commands.add_parser("promote-rc", help="create the final tag for a reviewed public candidate",
+                                  allow_abbrev=False)
+    promote.add_argument("commit", metavar="DEVELOPMENT_COMMIT")
+    promote.add_argument("candidate", metavar="PUBLIC_RC_TAG")
+    promote.add_argument("expected", metavar="EXPECTED_PUBLIC_SHA")
     release = commands.add_parser("release", help="publish a checked assembled release", allow_abbrev=False)
     release.add_argument("directory", type=Path)
     signing = commands.add_parser("configure-signing", help="verify public tag signing settings", allow_abbrev=False)
     signing.add_argument("--apply", action="store_true", help="create the approved public signing configuration")
     args = parser.parse_args(argv)
-    publishing = args.command == "source"
-    if publishing and args.rc is not None and (not args.tag or args.rc < 1):
+    promoting = args.command == "promote-rc"
+    publishing = args.command in ("source", "promote-rc")
+    if args.command == "source" and args.rc is not None and (not args.tag or args.rc < 1):
         parser.error("--rc requires --tag and a positive candidate number")
+    if promoting and (not CANDIDATE_TAG.fullmatch(args.candidate) or not re.fullmatch(r"[a-f0-9]{40}", args.expected)):
+        parser.error("promote-rc requires a release candidate tag and its full public commit SHA")
     try:
         profile = deployment_profile.load()
         if profile["placeholder"]:
@@ -339,8 +431,10 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
         settings = profile["repo"]
         if not GITHUB_REPOSITORY.fullmatch(settings["github"]):
             raise Refused("Invalid public repository in the deployment profile.")
+        if promoting and settings["github"] != publish_release.PUBLIC_REPOSITORY:
+            raise Refused("Promotion requires the project's public repository in the deployment profile.")
         stand_in = getattr(args, "stand_in_repo", None)
-        commit = source_commit(checkout, args.commit, publishing, settings["github"], stand_in)
+        commit = source_commit(checkout, args.commit, publishing, settings["github"], stand_in, current_main=promoting)
         with tempfile.TemporaryDirectory(prefix="anj-publish-") as directory:
             env = isolated_git_env()
             export = checked_export(checkout, commit, Path(directory), profile, env,
@@ -348,9 +442,12 @@ def main(argv=None, *, checkout=ROOT, ci_reader=None):
                                     test_inputs=publishing and stand_in is not None)
             if publishing:
                 remote = public_destination(settings, stand_in, env)
-                published = publish_tree(export, remote, settings, stand_in, commit, env)
-                if args.tag:
-                    publish_tag(export, remote, settings, stand_in, published, args.rc, env, ci_reader)
+                if promoting:
+                    promote_candidate(export, remote, settings["github"], args.candidate, args.expected, env, ci_reader)
+                else:
+                    published = publish_tree(export, remote, settings, stand_in, commit, env)
+                    if args.tag:
+                        publish_tag(export, remote, settings, stand_in, published, args.rc, env, ci_reader)
     except (Refused, export_gate.GateError) as error:
         print(f"Refused: {error}", file=sys.stderr)
         return 1

@@ -64,6 +64,20 @@ names the addresses to refuse in `ANJ_GATE_TEST_ADDRESSES="<address>[,<address>.
 a NOTE line saying so. Only a rehearsal passes `GITLEAKS` on to the check. Check passes the address
 override on as well and relays its NOTE line.
 
+## Promote a reviewed candidate
+
+Use the reviewed public commit SHA and the development commit that produced its source tree.
+
+```sh
+python3 tool/publish.py promote-rc <development-commit-id> <public-rc-tag> <public-commit-sha>
+```
+
+Run this from a clean checkout at the current private main. The command checks the development export
+in strict mode and compares its Git tree to the reviewed candidate. It derives the final version from that
+public commit and requires successful main CI and all platform build jobs for the exact candidate tag.
+It creates the final tag at the candidate commit, even if public main has since advanced. Rerunning the
+command confirms an existing final tag at the reviewed commit.
+
 ## Publish a release
 
 Run the release publisher from a clean checkout on development main after the final public tag is on

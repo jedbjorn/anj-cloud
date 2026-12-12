@@ -4,6 +4,9 @@ on:
   workflow_run:
     workflows: ['Client tag builds']
     types: [completed]
+  push:
+    branches: [main]
+    paths: ['.github/qa/mac-public-retest.json']
 
 permissions:
   contents: read
@@ -14,9 +17,14 @@ jobs:
     if: >-
       github.repository == 'jedbjorn/anj-cloud' &&
       github.event.repository.private == false &&
-      github.event.workflow_run.head_repository.full_name == 'jedbjorn/anj-cloud' &&
-      github.event.workflow_run.event == 'push' &&
-      startsWith(github.event.workflow_run.head_branch, 'v')
+      (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.head_repository.full_name == 'jedbjorn/anj-cloud' &&
+         github.event.workflow_run.event == 'push' &&
+         startsWith(github.event.workflow_run.head_branch, 'v')) ||
+        (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+         github.event.repository.default_branch == 'main')
+      )
     runs-on: macos-26
     timeout-minutes: 30
     env:
@@ -68,5 +76,11 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -rf -- "$RUNNER_TEMP/anj-reconnect-qa"
-          test ! -e "$RUNNER_TEMP/anj-reconnect-qa"
+          qa="$RUNNER_TEMP/anj-reconnect-qa"
+          for attempt in 1 2 3 4 5; do
+            rm -rf -- "$qa" 2>/dev/null || true
+            if test ! -e "$qa"; then exit 0; fi
+            sleep 1
+          done
+          echo 'The isolated QA scratch directory could not be removed.' >&2
+          exit 1

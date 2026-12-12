@@ -63,6 +63,29 @@ def kill_own_process(process):
     return 'stopped after the request'
 
 
+def settle_native_helpers():
+    # XCUITest launches the app and its test runner through LaunchServices.
+    # Only executables below this run's installation or DerivedData belong here.
+    prefixes = (str(EXE), str(TASK / 'derived' / 'Build' / 'Products') + '/')
+    for stop in (signal.SIGTERM, signal.SIGKILL):
+        for _ in range(10):
+            output = subprocess.check_output(['/bin/ps', '-A', '-ww', '-o', 'pid=,command='], text=True)
+            pids = []
+            for row in output.splitlines():
+                pid, _, command = row.strip().partition(' ')
+                if command.lstrip().startswith(prefixes):
+                    pids.append(int(pid))
+            if not pids:
+                return True
+            for pid in pids:
+                try:
+                    os.kill(pid, stop)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.1)
+    return False
+
+
 class LaunchedApplication:
     def __init__(self, path):
         arguments = [str(EXE), '--profile-dir', str(PROFILE), '--default-root', str(PARENT)]
@@ -224,7 +247,10 @@ class QualificationCloud(FakeNextcloud):
         super().__init__()
         self.items.clear()
         self.delay_audit = False
-        self.open_handoff_while_held = False
+        self.audit_replies = set()
+        self.audit_replied_after_editor = False
+        self.selected_read = False
+        self.selected_download = False
         self.body = {'Resident/verified.txt': RESIDENT, 'Cloud/selected.txt': SELECTED}
         for number in range(1, 25):
             self.body[f'Audit-{number:02}/item.txt'] = f'Synthetic cloud object {number:02}\n'.encode()
@@ -250,18 +276,24 @@ class QualificationCloud(FakeNextcloud):
             if request.path.endswith('/anj-cloud') and request.method == 'PROPFIND':
                 return web.Response(status=207, body=self.multistatus([self.response('')]))
             return web.Response(status=404)
-        if request.method == 'PROPFIND' and '/Audit-' in request.path and self.delay_audit:
-            # Hold the audit until ordinary Open hands the working copy to the editor.
-            deadline = time.monotonic() + 55
-            handoff = TASK / 'open-handed-off'
-            if not handoff.exists():
-                while not handoff.exists() and time.monotonic() < deadline:
-                    await asyncio.sleep(0.1)
-                if handoff.exists() and time.monotonic() < deadline:
-                    self.open_handoff_while_held = True
-            await asyncio.sleep(0.3)
+        path = self.path(request.raw_path)
+        if self.delay_audit and request.method == 'PROPFIND' and request.headers.get('Depth') == '1' and path.startswith('Audit-'):
+            # A bounded series of successful responses leaves time for ordinary Open
+            # between listing batches and stays below the client's DAV read timeout.
+            (TASK / 'audit-started').touch()
+            await asyncio.sleep(2)
+            response = await super().handle(request)
+            if response.status == 207 and request.transport and not request.transport.is_closing():
+                self.audit_replies.add(path)
+                if (TASK / 'open-handed-off').is_file():
+                    self.audit_replied_after_editor = True
+            return response
+        if self.delay_audit and path == 'Cloud/selected.txt':
+            if request.method == 'PROPFIND' and request.headers.get('Depth') == '0':
+                self.selected_read = True
+            if request.method == 'GET':
+                self.selected_download = True
         if request.method == 'GET':
-            path = self.path(request.raw_path)
             if path not in self.body:
                 return web.Response(status=404)
             return web.Response(body=self.body[path], headers={'ETag': self.items[path]['etag']})
@@ -293,7 +325,15 @@ def run(cloud):
                    '-scheme', 'MacReconnectQA', '-destination', 'platform=macOS',
                    '-derivedDataPath', str(TASK / 'derived'), '-parallel-testing-enabled', 'NO',
                    '-only-testing:OpenTests/OpenTests/' + name]
-        subprocess.run(command, check=True, timeout=timeout)
+        with subprocess.Popen(command, start_new_session=True) as test:
+            try:
+                status = test.wait(timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(test.pid, signal.SIGKILL)
+                test.wait(5)
+                raise
+            if status:
+                raise subprocess.CalledProcessError(status, command)
 
     try:
         result['root_setup'] = launch('root-setup', False)
@@ -340,9 +380,7 @@ def run(cloud):
         with sqlite3.connect(DATABASE) as db:
             db.execute("DELETE FROM settings WHERE key = 'davListingAnchorV1'")
         cloud.delay_audit = True
-        ui_test('testOpenCloudOnlyFileDuringAudit', 155)
-        result['open_elapsed_micros'] = json.loads((TASK / 'ui-open.json').read_text())
-        result['open_handoff_while_webdav_held'] = cloud.open_handoff_while_held
+        ui_test('testOpenCloudOnlyFileDuringAudit', 100)
         with sqlite3.connect(DATABASE) as db:
             operations = [json.loads(data) for data, in db.execute('SELECT body FROM operations')]
         copy = next(op for op in operations if op.get('kind') == 'working' and op.get('path') == 'Cloud/selected.txt')
@@ -353,14 +391,29 @@ def run(cloud):
                 or result['resident_after_open_sha256'] != result['fixture']['resident_expected_sha256']):
             raise RuntimeError('The Open working copy or existing resident file differs from fixture bytes')
     finally:
-        statuses = {}
-        for purpose in ('device-key', 'invitation'):
-            check_args = ['-s', SERVICE, '-a', f'anj-cloud:{profile}:{purpose}', str(KEYCHAIN)]
-            subprocess.run([SECURITY, 'delete-generic-password', *check_args], capture_output=True)
-            statuses[purpose] = subprocess.run([SECURITY, 'find-generic-password', *check_args],
-                                                 capture_output=True).returncode == 44  # errSecItemNotFound
-        result['app_created_keychain_items_absent_after_cleanup'] = statuses
-        write_result()
+        cloud.delay_audit = False
+        try:
+            result['owned_native_helpers_exited'] = settle_native_helpers()
+            result['open_ui_phases'] = {name: (TASK / name).is_file() for name in (
+                'audit-started', 'open-window', 'open-search', 'open-file-visible',
+                'open-double-click', 'open-handed-off')}
+            open_timings = TASK / 'ui-open.json'
+            if open_timings.is_file():
+                result['open_elapsed_micros'] = json.loads(open_timings.read_text())
+            result['audit_folders_read'] = len(cloud.audit_replies)
+            result['audit_folders_expected'] = sum(path.startswith('Audit-') for path in cloud.body)
+            result['audit_replied_after_editor'] = cloud.audit_replied_after_editor
+            result['selected_file_read'] = cloud.selected_read
+            result['selected_file_downloaded'] = cloud.selected_download
+        finally:
+            statuses = {}
+            for purpose in ('device-key', 'invitation'):
+                check_args = ['-s', SERVICE, '-a', f'anj-cloud:{profile}:{purpose}', str(KEYCHAIN)]
+                subprocess.run([SECURITY, 'delete-generic-password', *check_args], capture_output=True)
+                statuses[purpose] = subprocess.run([SECURITY, 'find-generic-password', *check_args],
+                                                     capture_output=True).returncode == 44  # errSecItemNotFound
+            result['app_created_keychain_items_absent_after_cleanup'] = statuses
+            write_result()
 
 
 async def main():

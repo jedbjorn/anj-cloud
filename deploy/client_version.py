@@ -9,8 +9,8 @@ VERSION_PATH = "apps/client/release-version.json"
 MAX_VERSION_CODE = 2100000000
 
 
-def version_code(repo, commit, runner=subprocess.run):
-    result = runner(["git", "-C", str(repo), "show", f"{commit}:{VERSION_PATH}"], capture_output=True)
+def version_code(repo, commit, runner=subprocess.run, *, env=None):
+    result = runner(["git", "-C", str(repo), "show", f"{commit}:{VERSION_PATH}"], capture_output=True, env=env)
     if result.returncode:
         raise ValueError(f"Commit {commit[:12]} has no {VERSION_PATH}; allocate a release number first")
     try:
@@ -23,11 +23,11 @@ def version_code(repo, commit, runner=subprocess.run):
     return code
 
 
-def release_version(repo, commit):
-    code = version_code(repo, commit)
+def release_version(repo, commit, *, env=None):
+    code = version_code(repo, commit, env=env)
     date = subprocess.run(["git", "-C", str(repo), "show", "-s", "--format=%cd",
                            "--date=format-local:%Y.%m.%d", commit], check=True, capture_output=True,
-                          text=True, env={**os.environ, "TZ": "UTC"}).stdout.strip()
+                          text=True, env=dict(os.environ if env is None else env, TZ="UTC")).stdout.strip()
     return code, f"{date}.{code}"
 
 
