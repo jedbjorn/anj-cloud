@@ -26,6 +26,8 @@ SECURITY = '/usr/bin/security'
 KEYCHAIN = Path.home() / 'Library/Keychains/login.keychain-db'
 SERVICE = 'cloud.anj.anj-cloud'
 RESULT = TASK / 'guest-results.json'
+SELECTED_PATH = 'Open This Cloud File.txt'
+RESIDENT_PATH = 'Resident/verified.txt'
 
 
 def settings(values):
@@ -57,6 +59,8 @@ def events_since(before):
 def open_timings(before):
     events = events_since(before)
     milestones = [
+        ('savedRowsPublished', 'savedRowsPublished', {}),
+        ('selectionRequested', 'selection', {}),
         ('listingStarted', 'listingStarted', {}),
         ('selectionStarted', 'selectionStarted', {}),
         ('selectionUsable', 'selectionResult', {'usable': True}),
@@ -214,19 +218,19 @@ def launch(label, paired):
 
 
 def fingerprint():
-    path = ROOT / 'Resident' / 'verified.txt'
+    path = ROOT / RESIDENT_PATH
     with sqlite3.connect(DATABASE) as db:
         rows = {name: json.loads(value) for name, value in db.execute(
-            "SELECT path, body FROM entries WHERE path IN ('Resident/verified.txt','Cloud/selected.txt')")}
-    resident = rows.get('Resident/verified.txt', {})
-    cloud = rows.get('Cloud/selected.txt', {})
+            'SELECT path, body FROM entries WHERE path IN (?, ?)', (RESIDENT_PATH, SELECTED_PATH))}
+    resident = rows.get(RESIDENT_PATH, {})
+    cloud = rows.get(SELECTED_PATH, {})
     resident_sha256 = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
     return {'resident_bytes': path.stat().st_size if path.is_file() else None,
             'resident_sha256': resident_sha256,
             'resident_verified': bool(resident.get('expectedPresent') and resident.get('etag')
                                       and resident_sha256 == resident.get('localHash') == resident.get('baselineHash')),
             'resident_status': resident.get('status'),
-            'cloud_present': (ROOT / 'Cloud' / 'selected.txt').exists(),
+            'cloud_present': (ROOT / SELECTED_PATH).exists(),
             'cloud_catalogued': bool(cloud.get('etag')),
             'cloud_status': cloud.get('status')}
 
@@ -271,12 +275,23 @@ class QualificationCloud(FakeNextcloud):
         self.open_log_baseline = set()
         self.selected_read = False
         self.selected_download = False
-        self.body = {'Resident/verified.txt': RESIDENT, 'Cloud/selected.txt': SELECTED}
+        self.body = {}
+        self.add_file(RESIDENT_PATH, RESIDENT)
+        self.add_file(SELECTED_PATH, SELECTED)
+
+    def add_file(self, name, data):
+        parent = name.rpartition('/')[0]
+        if parent and parent not in self.items:
+            self.store(parent, True)
+        self.store(name, False)
+        self.body[name] = data
+
+    def start_audit(self):
+        # Leave the selected file on the initial Home screen. The newly
+        # arrived audit folders are absent from the saved GUI catalog.
         for number in range(1, 25):
-            self.body[f'Audit-{number:02}/item.txt'] = f'Synthetic cloud object {number:02}\n'.encode()
-        for name in sorted(self.body):
-            self.store(name.rpartition('/')[0], True)
-            self.store(name, False)
+            self.add_file(f'Audit-{number:02}/item.txt', f'Synthetic cloud object {number:02}\n'.encode())
+        self.delay_audit = True
 
     def response(self, path):
         original = super().response(path)
@@ -309,7 +324,7 @@ class QualificationCloud(FakeNextcloud):
                     self.audit_replied_after_editor = any(
                         observed(event, 'editorAccepted') for event in events_since(self.open_log_baseline))
             return response
-        if self.delay_audit and path == 'Cloud/selected.txt':
+        if self.delay_audit and path == SELECTED_PATH:
             if request.method == 'PROPFIND' and request.headers.get('Depth') == '0':
                 self.selected_read = True
             if request.method == 'GET':
@@ -329,7 +344,8 @@ def run(cloud):
     settings({'profileId': profile, 'desktopShortcut': 'skipped', 'server': origin})
     result = {
         'fixture': {
-            'folders': len(cloud.body), 'files': len(cloud.body), 'fixture_bytes': sum(map(len, cloud.body.values())),
+            'folders': sum(item['collection'] for item in cloud.items.values()),
+            'files': len(cloud.body), 'fixture_bytes': sum(map(len, cloud.body.values())),
             'loopback': True, 'gateway': 'repo gateway + edge, synthetic Nextcloud DAV',
             'resident_expected_sha256': hashlib.sha256(RESIDENT).hexdigest(),
             'selected_expected_sha256': hashlib.sha256(SELECTED).hexdigest(),
@@ -410,11 +426,11 @@ def run(cloud):
         write_result()
         if not result['app_enrolled']:
             raise RuntimeError('The installed app did not create its own gateway identity')
-        settings({'firstSync': 'done', 'retention': 'cloud'})
+        settings({'firstSync': 'done', 'retention': 'local'})
         with sqlite3.connect(DATABASE) as db:
             db.execute('INSERT OR REPLACE INTO entries(path,body) VALUES (?,?)',
-                       ('Resident', json.dumps({'path': 'Resident', 'kind': 'directory', 'override': 'local',
-                                               'expectedPresent': False, 'status': 'queued', 'size': 0})))
+                       (SELECTED_PATH, json.dumps({'path': SELECTED_PATH, 'kind': 'file', 'override': 'cloud',
+                                                  'expectedPresent': False, 'status': 'queued', 'size': 0})))
         result['driver_stage'] = 'prime'
         result['prime'] = launch('prime', True)
         write_result()
@@ -424,6 +440,7 @@ def run(cloud):
         if (result['prime_verified']['resident_sha256'] != result['fixture']['resident_expected_sha256']
                 or not result['prime_verified']['resident_verified']
                 or not result['prime_verified']['cloud_catalogued']
+                or result['prime_verified']['cloud_status'] != 'cloud-only'
                 or result['prime_verified']['cloud_present']):
             raise RuntimeError('Prime did not make a verified resident file and a cloud-only selection')
         result['driver_stage'] = 'five-starts'
@@ -446,14 +463,12 @@ def run(cloud):
         with sqlite3.connect(DATABASE) as db:
             db.execute("DELETE FROM settings WHERE key = 'davListingAnchorV1'")
         cloud.open_log_baseline = set((PROFILE / 'sync-timing').glob('*.jsonl'))
-        cloud.delay_audit = True
-        result['open_ui_phases'] = {'open-launch-requested': True}
-        LaunchedApplication(TASK / 'client-open.log')
-        result['open_ui_phases']['open-launch-returned'] = True
+        cloud.start_audit()
+        result['open_ui_phases'] = {}
         ui_test('testOpenCloudOnlyFileDuringAudit', 100, observe_open=True)
         with sqlite3.connect(DATABASE) as db:
             operations = [json.loads(data) for data, in db.execute('SELECT body FROM operations')]
-        copy = next(op for op in operations if op.get('kind') == 'working' and op.get('path') == 'Cloud/selected.txt')
+        copy = next(op for op in operations if op.get('kind') == 'working' and op.get('path') == SELECTED_PATH)
         result['open_content_sha256'] = hashlib.sha256(Path(copy['staged']).read_bytes()).hexdigest()
         result['resident_after_open_sha256'] = fingerprint()['resident_sha256']
         write_result()

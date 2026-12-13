@@ -7,9 +7,11 @@ import sys
 SAMPLE_TIMES = ("firstScreen", "rootReply", "connected", "settled", "upToDate")
 OPEN_TIMES = ("listingStarted", "selectionStarted", "selectionUsable", "editorAccepted", "listingCompleted", "auditSettled")
 OPEN_PHASES = ("open-test-entered", "open-launch-requested", "open-launch-returned", "open-pid-found",
-               "open-activate-requested", "open-app-active", "audit-started", "open-window",
-               "open-library-field", "open-text-focused", "open-search", "open-search-value",
-               "open-keyboard-open", "open-handed-off")
+               "open-app-active", "audit-started", "open-window", "open-screen-read",
+               "open-visible-title", "open-visible-search", "open-visible-saved-view", "open-visible-empty-library",
+               "open-visible-no-match", "open-visible-onboarding", "open-visible-pairing", "open-visible-keychain",
+               "open-visible-resident", "open-visible-target", "open-search-fallback", "open-double-click",
+               "open-handed-off")
 PAIR_PHASES = ("pair-test-entered", "pair-launch-requested", "pair-launch-returned", "pair-window",
                "pair-form", "pair-pasted", "pair-keyboard-submit", "pair-submitted", "pair-identity-recorded")
 DRIVER_STAGES = ("root-setup", "pair-test", "pair-recording", "prime", "five-starts", "open-test", "complete")
@@ -54,7 +56,8 @@ def main():
     approved = {
         "paired": result.get("app_enrolled") is True,
         "resident_and_cloud_states_verified": prime.get("resident_verified") is True and
-            prime.get("cloud_catalogued") is True and prime.get("cloud_present") is False,
+            prime.get("cloud_catalogued") is True and prime.get("cloud_status") == "cloud-only" and
+            prime.get("cloud_present") is False,
         "five_matched_processes": len(rows) == 5 and
             len({row.get("pid") for row in rows if type(row.get("pid")) is int}) == 5 and
             all(row.get("state_after_exit") == prime and row.get("process_termination") == "stopped after the request" and
@@ -89,6 +92,10 @@ def main():
             "audit_replied_after_editor": result.get("audit_replied_after_editor") is True,
             "selected_file_read": result.get("selected_file_read") is True,
             "selected_file_downloaded": result.get("selected_file_downloaded") is True,
+            "saved_rows_published_us": timings(result.get("open_elapsed_micros", {}),
+                                               ("savedRowsPublished",)).get("savedRowsPublished"),
+            "selection_requested_us": timings(result.get("open_elapsed_micros", {}),
+                                              ("selectionRequested",)).get("selectionRequested"),
             "refusals_us": timings(result.get("open_elapsed_micros", {}), ("selectionRefused", "editorRefused")),
         },
     }, indent=2))
