@@ -9,10 +9,27 @@ OPEN_TIMES = ("listingStarted", "selectionStarted", "selectionUsable", "editorAc
 OPEN_PHASES = ("open-test-entered", "open-launch-requested", "open-launch-returned", "open-pid-found",
                "open-activate-requested", "open-app-active", "audit-started", "open-window",
                "open-search", "open-file-visible", "open-double-click", "open-handed-off")
+PAIR_PHASES = ("pair-test-entered", "pair-launch-requested", "pair-launch-returned", "pair-window",
+               "pair-form", "pair-pasted", "pair-submitted", "pair-choices")
+DRIVER_STAGES = ("root-setup", "pair-test", "pair-recording", "prime", "five-starts", "open-test", "complete")
+DRIVER_FAILURES = ("process-timeout", "process-failed", "expected-state-missing",
+                   "required-file-missing", "file-access-denied", "other")
+PROCESS_TERMINATION = ("stopped after the request", "stopped before the request", "forced")
 
 
 def timings(row, keys):
     return {key: row[key] for key in keys if type(row.get(key)) in (int, float)}
+
+
+def test_observations(result, name, phases):
+    states = result.get(f"{name}_ui_phases", {})
+    status = result.get(f"{name}_test_status")
+    return {
+        "ui": {phase: states.get(phase) is True for phase in phases},
+        "test_status": status if status in ("passed", "test-failed", "timed-out") else "not-started",
+        "test_source_lines": [line for line in result.get(f"{name}_test_source_lines", [])
+                              if type(line) is int and 0 < line < 1000],
+    }
 
 
 def main():
@@ -23,9 +40,12 @@ def main():
     cleanup = result.get("app_created_keychain_items_absent_after_cleanup", {})
     rows = result.get("samples", [])
     audit = timings(result.get("open_elapsed_micros", {}), OPEN_TIMES)
-    phases = result.get("open_ui_phases", {})
     folder_counts = timings(result, ("audit_folders_expected", "audit_folders_read"))
     test_status = result.get("open_test_status")
+    driver = result.get("driver_stage")
+    failure = result.get("driver_failure")
+    root = result.get("root_setup", {})
+    termination = root.get("process_termination")
     audit_ordered = (len(audit) == len(OPEN_TIMES) and
                      all(audit[a] <= audit[b] for a, b in zip(OPEN_TIMES, OPEN_TIMES[1:])) and
                      audit["listingStarted"] < audit["selectionStarted"] and
@@ -51,13 +71,19 @@ def main():
     print(json.dumps({
         "passed": status == 0 and all(approved.values()),
         "claims": approved,
+        "driver_stage": driver if driver in DRIVER_STAGES else "not-started",
+        "driver_failure": failure if failure in DRIVER_FAILURES else None,
+        "root_setup_observations": {
+            "first_screen_ms": timings(root, ("firstScreen",)).get("firstScreen"),
+            "window": bool(root.get("window")),
+            "created_root": result.get("root_directory_created") is True,
+            "process_termination": termination if termination in PROCESS_TERMINATION else None,
+        },
+        "pair_observations": test_observations(result, "pair", PAIR_PHASES),
         "starts_ms_from_dart_entry": [timings(row, SAMPLE_TIMES) for row in rows],
         "open_during_audit_us_from_dart_entry": audit,
         "open_observations": {
-            "ui": {phase: phases.get(phase) is True for phase in OPEN_PHASES},
-            "test_status": test_status if test_status in ("passed", "test-failed", "timed-out") else "not-started",
-            "test_source_lines": [line for line in result.get("open_test_source_lines", [])
-                                  if type(line) is int and 0 < line < 1000],
+            **test_observations(result, "open", OPEN_PHASES),
             "audit_folders": folder_counts,
             "audit_replied_after_editor": result.get("audit_replied_after_editor") is True,
             "selected_file_read": result.get("selected_file_read") is True,

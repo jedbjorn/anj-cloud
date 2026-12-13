@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from mac_qa_summary import OPEN_PHASES, OPEN_TIMES
+from mac_qa_summary import OPEN_PHASES, OPEN_TIMES, PAIR_PHASES
 
 TASK = Path(sys.argv[1]).resolve()
 APP = TASK / 'installed' / 'AnJ Cloud.app'
@@ -371,22 +371,29 @@ def run(cloud):
                 test.wait(5)
                 raise
             finally:
+                stage = 'open' if observe_open else 'pair'
+                output = log.read_text(errors='replace')
+                lines = re.findall(r'OpenTests\.swift:(\d+)(?::\d+)?: error', output)
+                phases = set(re.findall(r'\bANJ_QA_PHASE ([a-z-]+)\b', output))
+                result[f'{stage}_test_status'] = phase
+                result[f'{stage}_test_source_lines'] = sorted({int(line) for line in lines})
                 if observe_open:
-                    output = log.read_text(errors='replace')
-                    lines = re.findall(r'OpenTests\.swift:(\d+)(?::\d+)?: error', output)
-                    phases = set(re.findall(r'\bANJ_QA_PHASE ([a-z-]+)\b', output))
-                    result['open_test_status'] = phase
-                    result['open_test_source_lines'] = sorted({int(line) for line in lines})
                     open_phases = result['open_ui_phases']
                     open_phases.update({name: name in phases for name in OPEN_PHASES if name not in open_phases})
                     result['open_ui_phases']['audit-started'] = (TASK / 'audit-started').is_file()
                     result['open_elapsed_micros'] = open_timings(cloud.open_log_baseline)
+                else:
+                    result['pair_ui_phases'] = {name: name in phases for name in PAIR_PHASES}
 
     try:
+        result['driver_stage'] = 'root-setup'
         result['root_setup'] = launch('root-setup', False)
+        result['root_directory_created'] = ROOT.exists()
         write_result()
         checked(result['root_setup'])
+        result['driver_stage'] = 'pair-test'
         ui_test('testNativePair', 100)
+        result['driver_stage'] = 'pair-recording'
         with sqlite3.connect(DATABASE) as db:
             recording = dict(db.execute("SELECT key,value FROM settings WHERE key IN "
                                         "('certificate','accountUid','accountOrigin','firstSync')"))
@@ -399,6 +406,7 @@ def run(cloud):
             db.execute('INSERT OR REPLACE INTO entries(path,body) VALUES (?,?)',
                        ('Resident', json.dumps({'path': 'Resident', 'kind': 'directory', 'override': 'local',
                                                'expectedPresent': False, 'status': 'queued', 'size': 0})))
+        result['driver_stage'] = 'prime'
         result['prime'] = launch('prime', True)
         write_result()
         checked(result['prime'])
@@ -409,6 +417,7 @@ def run(cloud):
                 or not result['prime_verified']['cloud_catalogued']
                 or result['prime_verified']['cloud_present']):
             raise RuntimeError('Prime did not make a verified resident file and a cloud-only selection')
+        result['driver_stage'] = 'five-starts'
         for number in range(1, 6):
             time.sleep(0.5)
             sample = launch(f'cold-{number}', True)
@@ -424,6 +433,7 @@ def run(cloud):
             'worst': max(sample['window']['elapsed_ms_at_poll'] for sample in result['samples']),
         }
         write_result()
+        result['driver_stage'] = 'open-test'
         with sqlite3.connect(DATABASE) as db:
             db.execute("DELETE FROM settings WHERE key = 'davListingAnchorV1'")
         cloud.open_log_baseline = set((PROFILE / 'sync-timing').glob('*.jsonl'))
@@ -441,6 +451,17 @@ def run(cloud):
         if (result['open_content_sha256'] != result['fixture']['selected_expected_sha256']
                 or result['resident_after_open_sha256'] != result['fixture']['resident_expected_sha256']):
             raise RuntimeError('The Open working copy or existing resident file differs from fixture bytes')
+        result['driver_stage'] = 'complete'
+    except Exception as error:
+        failure_types = {
+            subprocess.TimeoutExpired: 'process-timeout',
+            subprocess.CalledProcessError: 'process-failed',
+            RuntimeError: 'expected-state-missing',
+            FileNotFoundError: 'required-file-missing',
+            PermissionError: 'file-access-denied',
+        }
+        result['driver_failure'] = failure_types.get(type(error), 'other')
+        raise
     finally:
         cloud.delay_audit = False
         try:
