@@ -13,6 +13,8 @@ import subprocess
 import sys
 import time
 
+from mac_qa_summary import OPEN_PHASES, OPEN_TIMES
+
 TASK = Path(sys.argv[1]).resolve()
 APP = TASK / 'installed' / 'AnJ Cloud.app'
 EXE = APP / 'Contents/MacOS/AnJ Cloud'
@@ -50,6 +52,22 @@ def events_since(before):
                 except json.JSONDecodeError:
                     pass
     return sorted(output, key=lambda event: event['elapsedMicros'])
+
+
+def open_timings(before):
+    events = events_since(before)
+    milestones = [
+        ('listingStarted', 'listingStarted', {}),
+        ('selectionStarted', 'selectionStarted', {}),
+        ('selectionUsable', 'selectionResult', {'usable': True}),
+        ('selectionRefused', 'selectionResult', {'usable': False}),
+        ('editorAccepted', 'editorAccepted', {}),
+        ('editorRefused', 'editorRefused', {}),
+        ('listingCompleted', 'listingResult', {'complete': True}),
+        ('auditSettled', 'passCheckpoint', {'completed': True, 'listed': True}),
+    ]
+    return {key: event['elapsedMicros'] for key, name, details in milestones
+            if (event := next((event for event in events if observed(event, name, **details)), None))}
 
 
 def kill_own_process(process):
@@ -250,6 +268,7 @@ class QualificationCloud(FakeNextcloud):
         self.delay_audit = False
         self.audit_replies = set()
         self.audit_replied_after_editor = False
+        self.open_log_baseline = set()
         self.selected_read = False
         self.selected_download = False
         self.body = {'Resident/verified.txt': RESIDENT, 'Cloud/selected.txt': SELECTED}
@@ -282,12 +301,13 @@ class QualificationCloud(FakeNextcloud):
             # A bounded series of successful responses leaves time for ordinary Open
             # between listing batches and stays below the client's DAV read timeout.
             (TASK / 'audit-started').touch()
-            await asyncio.sleep(2)
+            await asyncio.sleep(3)
             response = await super().handle(request)
             if response.status == 207 and request.transport and not request.transport.is_closing():
                 self.audit_replies.add(path)
-                if (TASK / 'open-handed-off').is_file():
-                    self.audit_replied_after_editor = True
+                if not self.audit_replied_after_editor:
+                    self.audit_replied_after_editor = any(
+                        observed(event, 'editorAccepted') for event in events_since(self.open_log_baseline))
             return response
         if self.delay_audit and path == 'Cloud/selected.txt':
             if request.method == 'PROPFIND' and request.headers.get('Depth') == '0':
@@ -321,7 +341,7 @@ def run(cloud):
     def write_result():
         RESULT.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
 
-    def ui_test(name, timeout):
+    def ui_test(name, timeout, *, observe_open=False):
         command = ['xcodebuild', 'test-without-building', '-project', str(TASK / 'MacReconnectQA.xcodeproj'),
                    '-scheme', 'MacReconnectQA', '-destination', 'platform=macOS',
                    '-derivedDataPath', str(TASK / 'derived'), '-parallel-testing-enabled', 'NO',
@@ -331,7 +351,17 @@ def run(cloud):
                 command, stdout=stdout, stderr=subprocess.STDOUT, start_new_session=True) as test:
             phase = 'test-failed'
             try:
-                status = test.wait(timeout)
+                deadline = time.monotonic() + timeout
+                while observe_open and test.poll() is None and time.monotonic() < deadline:
+                    audit = open_timings(cloud.open_log_baseline)
+                    if all(name in audit for name in OPEN_TIMES):
+                        (TASK / 'open-telemetry-complete').touch()
+                        break
+                    if 'editorRefused' in audit or 'selectionRefused' in audit:
+                        (TASK / 'open-telemetry-refused').touch()
+                        break
+                    time.sleep(0.1)
+                status = test.wait(max(0, deadline - time.monotonic()))
                 if status:
                     raise subprocess.CalledProcessError(status, command)
                 phase = 'passed'
@@ -341,10 +371,16 @@ def run(cloud):
                 test.wait(5)
                 raise
             finally:
-                if name == 'testOpenCloudOnlyFileDuringAudit':
-                    lines = re.findall(r'OpenTests\.swift:(\d+)(?::\d+)?: error', log.read_text(errors='replace'))
+                if observe_open:
+                    output = log.read_text(errors='replace')
+                    lines = re.findall(r'OpenTests\.swift:(\d+)(?::\d+)?: error', output)
+                    phases = set(re.findall(r'\bANJ_QA_PHASE ([a-z-]+)\b', output))
                     result['open_test_status'] = phase
                     result['open_test_source_lines'] = sorted({int(line) for line in lines})
+                    open_phases = result['open_ui_phases']
+                    open_phases.update({name: name in phases for name in OPEN_PHASES if name not in open_phases})
+                    result['open_ui_phases']['audit-started'] = (TASK / 'audit-started').is_file()
+                    result['open_elapsed_micros'] = open_timings(cloud.open_log_baseline)
 
     try:
         result['root_setup'] = launch('root-setup', False)
@@ -390,8 +426,12 @@ def run(cloud):
         write_result()
         with sqlite3.connect(DATABASE) as db:
             db.execute("DELETE FROM settings WHERE key = 'davListingAnchorV1'")
+        cloud.open_log_baseline = set((PROFILE / 'sync-timing').glob('*.jsonl'))
         cloud.delay_audit = True
-        ui_test('testOpenCloudOnlyFileDuringAudit', 100)
+        result['open_ui_phases'] = {'open-launch-requested': True}
+        LaunchedApplication(TASK / 'client-open.log')
+        result['open_ui_phases']['open-launch-returned'] = True
+        ui_test('testOpenCloudOnlyFileDuringAudit', 100, observe_open=True)
         with sqlite3.connect(DATABASE) as db:
             operations = [json.loads(data) for data, in db.execute('SELECT body FROM operations')]
         copy = next(op for op in operations if op.get('kind') == 'working' and op.get('path') == 'Cloud/selected.txt')
@@ -405,14 +445,6 @@ def run(cloud):
         cloud.delay_audit = False
         try:
             result['owned_native_helpers_exited'] = settle_native_helpers()
-            result['open_ui_phases'] = {name: (TASK / name).is_file() for name in (
-                'open-marker-ok', 'open-launch-requested', 'open-launch-returned',
-                'open-pid-found', 'open-activate-requested', 'open-app-active',
-                'audit-started', 'open-window', 'open-search', 'open-file-visible',
-                'open-double-click', 'open-handed-off')}
-            open_timings = TASK / 'ui-open.json'
-            if open_timings.is_file():
-                result['open_elapsed_micros'] = json.loads(open_timings.read_text())
             result['audit_folders_read'] = len(cloud.audit_replies)
             result['audit_folders_expected'] = sum(path.startswith('Audit-') for path in cloud.body)
             result['audit_replied_after_editor'] = cloud.audit_replied_after_editor

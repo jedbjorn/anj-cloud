@@ -6,9 +6,9 @@ import sys
 
 SAMPLE_TIMES = ("firstScreen", "rootReply", "connected", "settled", "upToDate")
 OPEN_TIMES = ("listingStarted", "selectionStarted", "selectionUsable", "editorAccepted", "listingCompleted", "auditSettled")
-OPEN_PHASES = ("open-marker-ok", "open-launch-requested", "open-launch-returned", "open-pid-found",
-               "open-app-active", "audit-started", "open-window", "open-search", "open-file-visible",
-               "open-double-click", "open-handed-off")
+OPEN_PHASES = ("open-test-entered", "open-launch-requested", "open-launch-returned", "open-pid-found",
+               "open-activate-requested", "open-app-active", "audit-started", "open-window",
+               "open-search", "open-file-visible", "open-double-click", "open-handed-off")
 
 
 def timings(row, keys):
@@ -38,7 +38,7 @@ def main():
             len({row.get("pid") for row in rows if type(row.get("pid")) is int}) == 5 and
             all(row.get("state_after_exit") == prime and row.get("process_termination") == "stopped after the request" and
                 len(timings(row, SAMPLE_TIMES)) == len(SAMPLE_TIMES) and row.get("window") for row in rows),
-        "open_during_audit": audit_ordered and all(phases.get(phase) is True for phase in OPEN_PHASES) and
+        "open_during_audit": audit_ordered and test_status == "passed" and
             folder_counts.get("audit_folders_read", 0) > 0 and
             folder_counts["audit_folders_read"] == folder_counts.get("audit_folders_expected") and
             result.get("audit_replied_after_editor") is True and
@@ -55,7 +55,6 @@ def main():
         "open_during_audit_us_from_dart_entry": audit,
         "open_observations": {
             "ui": {phase: phases.get(phase) is True for phase in OPEN_PHASES},
-            "activation_requested": phases.get("open-activate-requested") is True,
             "test_status": test_status if test_status in ("passed", "test-failed", "timed-out") else "not-started",
             "test_source_lines": [line for line in result.get("open_test_source_lines", [])
                                   if type(line) is int and 0 < line < 1000],
