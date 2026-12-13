@@ -8,7 +8,8 @@ SAMPLE_TIMES = ("firstScreen", "rootReply", "connected", "settled", "upToDate")
 OPEN_TIMES = ("listingStarted", "selectionStarted", "selectionUsable", "editorAccepted", "listingCompleted", "auditSettled")
 OPEN_PHASES = ("open-test-entered", "open-launch-requested", "open-launch-returned", "open-pid-found",
                "open-activate-requested", "open-app-active", "audit-started", "open-window",
-               "open-search", "open-file-visible", "open-keyboard-open", "open-double-click", "open-handed-off")
+               "open-library-field", "open-text-focused", "open-search", "open-search-value",
+               "open-keyboard-open", "open-handed-off")
 PAIR_PHASES = ("pair-test-entered", "pair-launch-requested", "pair-launch-returned", "pair-window",
                "pair-form", "pair-pasted", "pair-keyboard-submit", "pair-submitted", "pair-identity-recorded")
 DRIVER_STAGES = ("root-setup", "pair-test", "pair-recording", "prime", "five-starts", "open-test", "complete")
