@@ -341,6 +341,13 @@ def run(cloud):
     def write_result():
         RESULT.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n')
 
+    def pairing_recorded():
+        with sqlite3.connect(f'{DATABASE.as_uri()}?mode=ro', uri=True, timeout=1) as db:
+            recording = dict(db.execute("SELECT key,value FROM settings WHERE key IN "
+                                        "('certificate','accountUid','accountOrigin')"))
+        return (bool(recording.get('certificate')) and recording.get('accountUid') == 'alice'
+                and recording.get('accountOrigin') == origin)
+
     def ui_test(name, timeout, *, observe_open=False):
         command = ['xcodebuild', 'test-without-building', '-project', str(TASK / 'MacReconnectQA.xcodeproj'),
                    '-scheme', 'MacReconnectQA', '-destination', 'platform=macOS',
@@ -352,13 +359,18 @@ def run(cloud):
             phase = 'test-failed'
             try:
                 deadline = time.monotonic() + timeout
-                while observe_open and test.poll() is None and time.monotonic() < deadline:
-                    audit = open_timings(cloud.open_log_baseline)
-                    if all(name in audit for name in OPEN_TIMES):
-                        (TASK / 'open-telemetry-complete').touch()
-                        break
-                    if 'editorRefused' in audit or 'selectionRefused' in audit:
-                        (TASK / 'open-telemetry-refused').touch()
+                while test.poll() is None and time.monotonic() < deadline:
+                    if observe_open:
+                        audit = open_timings(cloud.open_log_baseline)
+                        if all(name in audit for name in OPEN_TIMES):
+                            (TASK / 'open-telemetry-complete').touch()
+                            break
+                        if 'editorRefused' in audit or 'selectionRefused' in audit:
+                            (TASK / 'open-telemetry-refused').touch()
+                            break
+                    elif pairing_recorded():
+                        result['app_enrolled'] = True
+                        (TASK / 'pair-enrollment-recorded').touch()
                         break
                     time.sleep(0.1)
                 status = test.wait(max(0, deadline - time.monotonic()))
@@ -394,12 +406,9 @@ def run(cloud):
         result['driver_stage'] = 'pair-test'
         ui_test('testNativePair', 100)
         result['driver_stage'] = 'pair-recording'
-        with sqlite3.connect(DATABASE) as db:
-            recording = dict(db.execute("SELECT key,value FROM settings WHERE key IN "
-                                        "('certificate','accountUid','accountOrigin','firstSync')"))
-        result['app_enrolled'] = bool(recording.get('certificate')) and recording.get('accountUid') == 'alice'
+        result['app_enrolled'] = pairing_recorded()
         write_result()
-        if not result['app_enrolled'] or recording.get('accountOrigin') != origin:
+        if not result['app_enrolled']:
             raise RuntimeError('The installed app did not create its own gateway identity')
         settings({'firstSync': 'done', 'retention': 'cloud'})
         with sqlite3.connect(DATABASE) as db:
