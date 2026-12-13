@@ -1,11 +1,14 @@
 """Read and verify a single immutable public macOS Actions archive."""
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import time
 import zipfile
 
 EXPECTED_REPOSITORY = "jedbjorn/anj-cloud"
@@ -15,6 +18,10 @@ SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"sha256:([a-f0-9]{64})")
 BUNDLE_RECEIPT = "AnJ Cloud.app/Contents/Resources/bundle-receipt.json"
 RETEST = Path(__file__).with_name("mac-public-retest.json")
+HTTP_STATUS = re.compile(rb"\bHTTP(?:/\d(?:\.\d)?)? ([1-5]\d\d)\b")
+TRANSIENT_HTTP_STATUS = {408, 429, 500, 502, 503, 504}
+TRANSIENT_NETWORK = re.compile(rb"connection reset|connection refused|timed? out|timeout|deadline exceeded|\bEOF\b|"
+                               rb"temporary failure|no such host|error connecting to api\.github\.com", re.I)
 
 
 def require(condition, error):
@@ -22,8 +29,31 @@ def require(condition, error):
         raise SystemExit(error)
 
 
-def gh(*args):
-    return subprocess.check_output(["gh", *args], stderr=subprocess.DEVNULL, timeout=180)
+def gh(*args, output=None):
+    for delay in (1, 3, None):
+        destination = output.open("wb") if output is not None else nullcontext(subprocess.PIPE)
+        with destination as stream:
+            try:
+                timeout = 180 if output is not None else 45
+                result = subprocess.run(["gh", *args], stdout=stream, stderr=subprocess.PIPE, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                reason, transient = "timeout", True
+            else:
+                if result.returncode == 0:
+                    return result.stdout
+                status = HTTP_STATUS.search(result.stderr)
+                if status:
+                    code = int(status[1])
+                    reason, transient = f"HTTP {code // 100}xx", code in TRANSIENT_HTTP_STATUS
+                else:
+                    transient = bool(TRANSIENT_NETWORK.search(result.stderr))
+                    reason = "network error" if transient else "command failed"
+        if delay is None or not transient:
+            if output is not None:
+                output.unlink(missing_ok=True)
+            raise SystemExit(f"GitHub candidate read failed ({reason})")
+        print(f"Retrying GitHub candidate read ({reason})", file=sys.stderr)
+        time.sleep(delay)
 
 
 def api(path):
@@ -37,9 +67,7 @@ def sha256(path):
 
 def read_artifact(artifact, destination):
     wrapper = destination / "actions-artifact.zip"
-    with wrapper.open("wb") as stream:
-        subprocess.run(["gh", "api", f"repos/{EXPECTED_REPOSITORY}/actions/artifacts/{artifact['id']}/zip"],
-                       check=True, stdout=stream, stderr=subprocess.DEVNULL, timeout=180)
+    gh("api", f"repos/{EXPECTED_REPOSITORY}/actions/artifacts/{artifact['id']}/zip", output=wrapper)
     expected = DIGEST.fullmatch(artifact["digest"])
     require(expected and sha256(wrapper) == expected[1], "The downloaded Actions container differs from its digest")
     with zipfile.ZipFile(wrapper) as container:
